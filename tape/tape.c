@@ -301,7 +301,8 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
     int32_t head_a = (18800 * (unit >> 4)) >> 12;
     if (head_a < 1500) head_a = 1500;
     int32_t hiss = ((int32_t)t->hiss * unit) >> 16;
-    int32_t wind = spd > 85000 ? ((spd - 65536) > 8 * 65536 ? 8 * 65536 : (spd - 65536)) : 0;
+    int32_t wind = spd > 85000 ? ((spd - 65536) > 4 * 65536 ? 4 * 65536 : (spd - 65536)) : 0;
+    if (spd > 65536) head_a = head_a * 2 / 3;
     int32_t fb = t->delay_feedback + (freak >> 1);
     if (fb > 235) fb = 235;
     int32_t tap_target = (int32_t)t->delay_ms * 11290;
@@ -310,7 +311,7 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
     for (unsigned i = 0; i < B; ++i) {
         int32_t x = tdry[i] + ((rnd_s(t) >> 6) * hiss >> 8);
         if (wind) {
-            t->lp_wind += (((rnd_s(t) >> 3) * (wind >> 8) >> 8) - t->lp_wind) / 8;
+            t->lp_wind += (((rnd_s(t) >> 3) * (wind >> 8) >> 11) - t->lp_wind) / 16;
             x += t->lp_wind;
         }
         t->lp_tape += ((x - t->lp_tape) * head_a) / 32768;
