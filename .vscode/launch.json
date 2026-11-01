@@ -1,0 +1,19 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "FM1 Tape simulator (Edge)",
+      "type": "msedge",
+      "request": "launch",
+      "url": "http://127.0.0.1:8123/index.html",
+      "preLaunchTask": "Serve simulator"
+    },
+    {
+      "name": "FM1 Tape simulator (Chrome)",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8123/index.html",
+      "preLaunchTask": "Serve simulator"
+    }
+  ]
+}

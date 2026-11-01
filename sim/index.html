@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FM1 Tape Loop simulator</title>
+<style>
+  body { background:#14141c; color:#ddd; font:13px/1.4 Consolas,monospace; margin:16px; }
+  h1 { font-size:15px; margin:0 0 10px; color:#9fe; }
+  #wrap { display:flex; gap:20px; flex-wrap:wrap; align-items:flex-start; }
+  canvas { width:480px; height:480px; image-rendering:pixelated; border:3px solid #333; border-radius:6px; background:#000; }
+  #start { position:fixed; inset:0; background:#000c; display:flex; align-items:center; justify-content:center;
+           font-size:22px; color:#9fe; cursor:pointer; z-index:9; }
+  .panel { min-width:360px; max-width:520px; }
+  .row { display:flex; flex-wrap:wrap; gap:4px; margin:6px 0; }
+  button { background:#2a2a38; color:#ddd; border:1px solid #444; border-radius:4px; padding:5px 8px; font:inherit; cursor:pointer; user-select:none; }
+  button:active, button.on { background:#4a7; color:#000; }
+  button.led { border-color:#fd4; box-shadow:0 0 6px #fd4a; }
+  .key { width:36px; height:46px; padding:2px; font-size:10px; }
+  .enc { display:flex; align-items:center; gap:3px; background:#1e1e28; padding:3px 6px; border-radius:4px; }
+  .enc span { width:24px; color:#9fe; }
+  h2 { font-size:12px; margin:12px 0 2px; color:#888; font-weight:normal; text-transform:uppercase; letter-spacing:1px; }
+  kbd { background:#2a2a38; border:1px solid #444; border-radius:3px; padding:0 4px; }
+  td { padding:1px 8px 1px 0; vertical-align:top; }
+</style>
+</head>
+<body>
+<div id="start">Click to start audio</div>
+<h1>FM1 Tape Loop: simulator (same engine, UI and cassette code as the firmware)</h1>
+<div id="wrap">
+  <div>
+    <canvas id="lcd" width="240" height="240"></canvas>
+    <div id="status"></div>
+  </div>
+  <div class="panel">
+    <h2>Buttons (hold with mouse)</h2><div class="row" id="buttons"></div>
+    <h2>Encoders (click +/- or mouse wheel)</h2><div class="row" id="encs"></div>
+    <h2>Knob: freak out</h2>
+    <input id="knob" type="range" min="0" max="1023" value="0" style="width:100%">
+    <h2>Keys 1-27 (pads = first 8, shuttle page uses all)</h2><div class="row" id="keys"></div>
+    <h2>Computer keyboard</h2>
+    <table>
+      <tr><td><kbd>A S D F G H J K</kbd></td><td>pads 1-8 (keys 1-8)</td></tr>
+      <tr><td><kbd>Z X C V B N M , . /</kbd> <kbd>Q W E R T Y U I O</kbd></td><td>keys 9-27 (shuttle page)</td></tr>
+      <tr><td><kbd>Space</kbd> <kbd>Enter</kbd></td><td>PLAY, REC</td></tr>
+      <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>hold rewind, hold fast-forward</td></tr>
+      <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></td><td>pages: tape, shuttle, pad FX, tape FX</td></tr>
+      <tr><td><kbd>5</kbd> + pad</td><td>hold SCL and press a pad to scrub</td></tr>
+      <tr><td><kbd>6</kbd></td><td>SAVE (hold 1.2 s = clear tape)</td></tr>
+      <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>E0 (loop length / level / wow)</td></tr>
+      <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>E6 pitch bend</td></tr>
+      <tr><td><kbd>-</kbd> <kbd>=</kbd></td><td>knob down / up</td></tr>
+    </table>
+  </div>
+</div>
+<script>
+const BTN = ['OCT-','OCT+','FX','SCL','ENV','LFO','EDIT','GLO','HOME','SAVE','ARP','SEQ','PLAY','REC'];
+const KB_KEYS = 'ASDFGHJK' + 'ZXCVBNM,./' + 'QWERTYUIO';
+const KB_BTN = { ' ':12, 'Enter':13, '[':0, ']':1, '1':8, '2':10, '3':2, '4':6, '5':3, '6':9 };
+const RATE = 44100, PAD_RATE = 32000;
+
+let wasm, mem, ex;
+let kbKeys = 0, msKeys = 0, kbBtn = 0, msBtn = 0;
+/* A press shorter than one frame is still seen for one frame. */
+let latchKeys = 0, latchBtn = 0;
+
+/* ---- pad sounds, synthesised at 32 kHz ---- */
+function synth(i) {
+  const n = i === 4 ? 40000 : 20000, d = new Float32Array(n);
+  let ph = 0, seed = 12345 + i;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2147483648 - 1; };
+  let lp = 0, hp = 0;
+  for (let k = 0; k < n; k++) {
+    const t = k / PAD_RATE; let v = 0;
+    switch (i) {
+      case 0: ph += 2*Math.PI*(42+110*Math.exp(-t*22))/PAD_RATE; v = Math.sin(ph)*Math.exp(-t*7); break;
+      case 1: ph += 2*Math.PI*190/PAD_RATE; v = (rnd()*0.7+Math.sin(ph)*0.6)*Math.exp(-t*16); break;
+      case 2: { const x = rnd(); hp = x - lp; lp = x; v = hp*Math.exp(-t*45); break; }
+      case 3: { const b = Math.floor(t*100)%4===3 ? 0 : 1; v = rnd()*Math.exp(-((t*1000)%12)/4)*Math.exp(-t*9)*b + rnd()*0.4*Math.exp(-t*14); break; }
+      case 4: { const f=55; ph += 2*Math.PI*f/PAD_RATE; v = (Math.sin(ph)+0.3*Math.sin(2*ph))*Math.exp(-t*2.2); break; }
+      case 5: ph += 2*Math.PI*(120+60*Math.exp(-t*12))/PAD_RATE; v = Math.sin(ph)*Math.exp(-t*8); break;
+      case 6: ph += 2*Math.PI*880/PAD_RATE; v = (Math.sin(ph)+0.5*Math.sin(2*ph))*Math.exp(-t*7); break;
+      default: ph += 2*Math.PI*(2400*Math.exp(-t*9)+120)/PAD_RATE; v = Math.sin(ph)*Math.exp(-t*6); break;
+    }
+    d[k] = v;
+  }
+  return d;
+}
+const names = ['KICK','SNARE','HAT','CLAP','BASS','TOM','BLEEP','ZAP'];
+
+async function boot() {
+  const res = await fetch('tape.wasm');
+  wasm = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+  ex = wasm.instance.exports; mem = ex.memory;
+  ex.sim_init();
+  for (let p = 0; p < 8; p++) {
+    const s = synth(p), ptr = ex.sim_pad_ptr(p);
+    const dst = new Int16Array(mem.buffer, ptr, s.length);
+    for (let k = 0; k < s.length; k++) dst[k] = Math.max(-1, Math.min(1, s[k] * 0.8)) * 32767;
+    ex.sim_pad_commit(p, s.length);
+  }
+  requestAnimationFrame(loop);
+}
+
+/* ---- audio ---- */
+let actx;
+function startAudio() {
+  if (actx) return;
+  actx = new AudioContext({ sampleRate: RATE });
+  const node = actx.createScriptProcessor(2048, 0, 2);
+  node.onaudioprocess = (e) => {
+    const n = e.outputBuffer.length;
+    ex.sim_render(n);
+    const a = new Float32Array(mem.buffer, ex.sim_audio_ptr(), 2 * n);
+    e.outputBuffer.getChannelData(0).set(a.subarray(0, n));
+    e.outputBuffer.getChannelData(1).set(a.subarray(n, 2 * n));
+  };
+  node.connect(actx.destination);
+  actx.resume();
+}
+document.getElementById('start').onclick = (e) => { startAudio(); e.currentTarget.remove(); };
+
+/* ---- LCD ---- */
+const cv = document.getElementById('lcd'), cx = cv.getContext('2d');
+const img = cx.createImageData(240, 240);
+let lastPaint = 0, ledMask = 0;
+function paint() {
+  const px = new Uint16Array(mem.buffer, ex.sim_frame(), 240 * 240), o = img.data;
+  for (let i = 0; i < px.length; i++) {
+    const c = px[i];
+    o[4*i] = ((c >> 11) & 31) * 255 / 31; o[4*i+1] = ((c >> 5) & 63) * 255 / 63; o[4*i+2] = (c & 31) * 255 / 31; o[4*i+3] = 255;
+  }
+  cx.putImageData(img, 0, 0);
+}
+function loop(now) {
+  ex.sim_input((kbKeys | msKeys | latchKeys) >>> 0, (kbBtn | msBtn | latchBtn) >>> 0, +knob.value);
+  latchKeys = latchBtn = 0;
+  ex.sim_update(now >>> 0);
+  if (now - lastPaint >= 33) { lastPaint = now; paint(); updateLeds(ex.sim_leds()); }
+  requestAnimationFrame(loop);
+}
+
+/* ---- on-screen controls ---- */
+const knob = document.getElementById('knob');
+function updateLeds(m) {
+  if (m === ledMask) return; ledMask = m;
+  btnEls.forEach((b, i) => b.classList.toggle('led', !!((m >> i) & 1)));
+}
+const btnEls = BTN.map((name, i) => {
+  const b = document.createElement('button'); b.textContent = name;
+  const dn = (e) => { e.preventDefault(); msBtn |= 1 << i; latchBtn |= 1 << i; b.classList.add('on'); };
+  const up = () => { msBtn &= ~(1 << i); b.classList.remove('on'); };
+  b.onpointerdown = dn; b.onpointerup = up; b.onpointerleave = up; b.onpointercancel = up;
+  document.getElementById('buttons').append(b); return b;
+});
+const keyEls = [];
+for (let i = 0; i < 27; i++) {
+  const b = document.createElement('button'); b.className = 'key';
+  b.innerHTML = (i + 1) + '<br>' + (i < 8 ? names[i].slice(0, 5) : '') + '<br>' + KB_KEYS[i];
+  const dn = (e) => { e.preventDefault(); msKeys |= 1 << i; latchKeys |= 1 << i; b.classList.add('on'); };
+  const up = () => { msKeys &= ~(1 << i); b.classList.remove('on'); };
+  b.onpointerdown = dn; b.onpointerup = up; b.onpointerleave = up; b.onpointercancel = up;
+  document.getElementById('keys').append(b); keyEls.push(b);
+}
+for (let i = 0; i < 7; i++) {
+  const d = document.createElement('div'); d.className = 'enc';
+  d.innerHTML = '<span>E' + i + '</span>';
+  const m = document.createElement('button'); m.textContent = '-'; m.onclick = () => ex.sim_encoder(i, -1);
+  const p = document.createElement('button'); p.textContent = '+'; p.onclick = () => ex.sim_encoder(i, 1);
+  d.append(m, p);
+  d.onwheel = (e) => { e.preventDefault(); ex.sim_encoder(i, e.deltaY < 0 ? 1 : -1); };
+  document.getElementById('encs').append(d);
+}
+
+/* ---- computer keyboard ---- */
+function kbDown(e, down) {
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+  let hit = false;
+  const ki = KB_KEYS.indexOf(k);
+  if (ki >= 0 && k.length === 1 && !(k in KB_BTN)) { kbKeys = down ? kbKeys | (1 << ki) : kbKeys & ~(1 << ki); if (down) latchKeys |= 1 << ki; keyEls[ki].classList.toggle('on', down); hit = true; }
+  const bk = e.key in KB_BTN ? e.key : (k in KB_BTN ? k : null);
+  if (bk !== null) { const i = KB_BTN[bk]; kbBtn = down ? kbBtn | (1 << i) : kbBtn & ~(1 << i); if (down) latchBtn |= 1 << i; btnEls[i].classList.toggle('on', down); hit = true; }
+  if (down && ex) {
+    if (e.key === 'ArrowLeft') { ex.sim_encoder(0, -1); hit = true; }
+    if (e.key === 'ArrowRight') { ex.sim_encoder(0, 1); hit = true; }
+    if (e.key === 'ArrowUp') { ex.sim_encoder(6, 1); hit = true; }
+    if (e.key === 'ArrowDown') { ex.sim_encoder(6, -1); hit = true; }
+    if (e.key === '-') { knob.value = Math.max(0, +knob.value - 64); hit = true; }
+    if (e.key === '=') { knob.value = Math.min(1023, +knob.value + 64); hit = true; }
+  }
+  if (hit) e.preventDefault();
+}
+addEventListener('keydown', (e) => { if (!actx) { startAudio(); document.getElementById('start')?.remove(); } kbDown(e, true); });
+addEventListener('keyup', (e) => kbDown(e, false));
+addEventListener('blur', () => { kbKeys = kbBtn = 0; });
+
+boot();
+</script>
+</body>
+</html>

@@ -34,6 +34,17 @@ Scrubbing removes hits exactly.
 - EDIT page: E0 wow, E1 flutter, E2 wobble, E3 hiss, E4 decay.
 - Hold SAVE for 1.2 s: clear the tape.
 
+## Simulator (test without a device)
+
+`sim/` compiles the same engine, UI and cassette code to WebAssembly and runs it in a browser page.
+The LCD, audio, LEDs and all controls are live; the keyboard and mouse stand in for the panel
+(the control map is on the page). The pad sounds are synthesised in the page, not the device's sample bank.
+
+In VS Code: **Run and Debug** > "FM1 Tape simulator (Edge)" (or Chrome). It builds `sim/tape.wasm`, starts a
+server on port 8123 and opens the page. Or run the task **Serve simulator** and open
+`http://127.0.0.1:8123/index.html` (Command Palette > "Simple Browser: Show"). Rebuild after editing
+`tape/` by rerunning the task. Click the page once to start audio.
+
 ## Test
 
     powershell -ExecutionPolicy Bypass -File test\run.ps1
