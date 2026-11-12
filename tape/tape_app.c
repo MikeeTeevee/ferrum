@@ -19,6 +19,7 @@
 
 static struct tape tape;
 static struct tape_ui ui;
+static int16_t tape_cache[TAPE_MAX_SECONDS * TAPE_RATE * 2];
 static uint16_t band[FM1_SCREEN_DMA_PIXELS];
 static unsigned band_y, frame_active;
 static uint32_t last_frame_ms, led_cache = 0xffffffffU;
@@ -42,6 +43,7 @@ void tape_app_set_pad(unsigned pad, const int16_t *pcm, unsigned frames, unsigne
 void tape_app_init(void)
 {
     tape_init(&tape);
+    tape_cache_bind(&tape, tape_cache, TAPE_MAX_SECONDS * TAPE_RATE);
     tape_ui_init(&ui, &tape);
     /* Pads stay silent until tape_app_set_pad() is called, e.g. from the sample bank. */
 }

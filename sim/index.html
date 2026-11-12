@@ -4,20 +4,20 @@
 <meta charset="utf-8">
 <title>FM1 Tape Loop simulator</title>
 <style>
-  body { background:#14141c; color:#ddd; font:13px/1.4 Consolas,monospace; margin:16px; }
-  h1 { font-size:15px; margin:0 0 10px; color:#9fe; }
+  body { background:#111011; color:#e4e3e1; font:13px/1.4 Consolas,monospace; margin:16px; }
+  h1 { font-size:15px; margin:0 0 10px; color:#baef61; }
   #wrap { display:flex; gap:20px; flex-wrap:wrap; align-items:flex-start; }
-  canvas { width:480px; height:480px; image-rendering:pixelated; border:3px solid #333; border-radius:6px; background:#000; }
+  canvas { width:480px; height:480px; image-rendering:pixelated; border:3px solid #743080; border-radius:6px; background:#000; }
   #start { position:fixed; inset:0; background:#000c; display:flex; align-items:center; justify-content:center;
-           font-size:22px; color:#9fe; cursor:pointer; z-index:9; }
+           font-size:22px; color:#baef61; cursor:pointer; z-index:9; }
   .panel { min-width:360px; max-width:520px; }
   .row { display:flex; flex-wrap:wrap; gap:4px; margin:6px 0; }
   button { background:#2a2a38; color:#ddd; border:1px solid #444; border-radius:4px; padding:5px 8px; font:inherit; cursor:pointer; user-select:none; }
-  button:active, button.on { background:#4a7; color:#000; }
-  button.led { border-color:#fd4; box-shadow:0 0 6px #fd4a; }
+  button:active, button.on { background:#baef61; color:#111; }
+  button.led { border-color:#d23ee7; box-shadow:0 0 6px #d23ee7aa; }
   .key { width:36px; height:46px; padding:2px; font-size:10px; }
   .enc { display:flex; align-items:center; gap:3px; background:#1e1e28; padding:3px 6px; border-radius:4px; }
-  .enc span { width:24px; color:#9fe; }
+  .enc span { width:24px; color:#baef61; }
   h2 { font-size:12px; margin:12px 0 2px; color:#888; font-weight:normal; text-transform:uppercase; letter-spacing:1px; }
   kbd { background:#2a2a38; border:1px solid #444; border-radius:3px; padding:0 4px; }
   td { padding:1px 8px 1px 0; vertical-align:top; }
@@ -26,6 +26,7 @@
 <body>
 <div id="start">Click to start audio</div>
 <h1>FM1 Tape Loop: simulator (same engine, UI and cassette code as the firmware)</h1>
+<p>Ten cassettes store loop length, dubbed pad hits and synth notes, and per-pad settings; simulator slots persist in this browser.</p>
 <div id="wrap">
   <div>
     <canvas id="lcd" width="240" height="240"></canvas>
@@ -36,16 +37,20 @@
     <h2>Encoders (click +/- or mouse wheel)</h2><div class="row" id="encs"></div>
     <h2>Knob: freak out</h2>
     <input id="knob" type="range" min="0" max="1023" value="0" style="width:100%">
-    <h2>Keys 1-27 (pads = first 8, shuttle page uses all)</h2><div class="row" id="keys"></div>
+    <h2>Keys 1-27 (pads = first 8; shuttle and synth use all)</h2><div class="row" id="keys"></div>
     <h2>Computer keyboard</h2>
     <table>
       <tr><td><kbd>A S D F G H J K</kbd></td><td>pads 1-8 (keys 1-8)</td></tr>
-      <tr><td><kbd>Z X C V B N M , . /</kbd> <kbd>Q W E R T Y U I O</kbd></td><td>keys 9-27 (shuttle page)</td></tr>
+      <tr><td><kbd>Z X C V B N M , . /</kbd> <kbd>Q W E R T Y U I O</kbd></td><td>keys 9-27 (shuttle and synth pages)</td></tr>
       <tr><td><kbd>Space</kbd> <kbd>Enter</kbd></td><td>PLAY, REC</td></tr>
-      <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>hold rewind, hold fast-forward</td></tr>
+      <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>OCT-/OCT+: synth octave when synth is selected, otherwise hold rewind / fast-forward</td></tr>
       <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></td><td>pages: tape, shuttle, pad FX, tape FX</td></tr>
       <tr><td><kbd>5</kbd> + pad</td><td>hold SCL and press a pad to scrub</td></tr>
-      <tr><td><kbd>6</kbd></td><td>SAVE (hold 1.2 s = clear tape)</td></tr>
+      <tr><td><kbd>7</kbd></td><td>SAMPLES page (E0 pad, E1 volume, E2 reverb, E3 delay, E4 pitch)</td></tr>
+      <tr><td><kbd>8</kbd></td><td>toggle micro-loop; E1 moves, E2 sizes, E3 toggles hold on tape/shuttle pages</td></tr>
+      <tr><td><kbd>9</kbd></td><td>BIAS HEAD synth: E5 selects parameter bank, E0–E4 edit; all 27 keys play notes</td></tr>
+      <tr><td><kbd>0</kbd></td><td>LFO: toggle keyboard instrument between pads and synth</td></tr>
+      <tr><td><kbd>6</kbd></td><td>open SAVE; E0 selects, tap SAVE again stores, PLAY loads (hold 1.2 s clears current loop)</td></tr>
       <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>E0 (loop length / level / wow)</td></tr>
       <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>E6 pitch bend</td></tr>
       <tr><td><kbd>-</kbd> <kbd>=</kbd></td><td>knob down / up</td></tr>
@@ -55,13 +60,60 @@
 <script>
 const BTN = ['OCT-','OCT+','FX','SCL','ENV','LFO','EDIT','GLO','HOME','SAVE','ARP','SEQ','PLAY','REC'];
 const KB_KEYS = 'ASDFGHJK' + 'ZXCVBNM,./' + 'QWERTYUIO';
-const KB_BTN = { ' ':12, 'Enter':13, '[':0, ']':1, '1':8, '2':10, '3':2, '4':6, '5':3, '6':9 };
+const KB_BTN = { ' ':12, 'Enter':13, '[':0, ']':1, '1':8, '2':10, '3':2, '4':6, '5':3, '6':9, '7':7, '8':11, '9':4, '0':5 };
 const RATE = 44100, PAD_RATE = 32000;
 
 let wasm, mem, ex;
 let kbKeys = 0, msKeys = 0, kbBtn = 0, msBtn = 0;
+const SLOT_STORAGE_KEY = 'fm1-tape-cassettes-v1';
+let storedSlotGeneration = 0, failedSlotGeneration = -1;
 /* A press shorter than one frame is still seen for one frame. */
 let latchKeys = 0, latchBtn = 0;
+
+function restoreSavedSlots() {
+  let serialized;
+  try { serialized = localStorage.getItem(SLOT_STORAGE_KEY); }
+  catch (error) { console.error('Could not read saved cassettes from browser storage:', error); return; }
+  if (!serialized) return;
+  let saved;
+  try { saved = JSON.parse(serialized); }
+  catch (error) { console.error('Saved cassettes are not valid JSON:', error); return; }
+  if ((saved.version !== 1 && saved.version !== 2 && saved.version !== 3 && saved.version !== 4) || !Array.isArray(saved.slots) || saved.slots.length !== ex.sim_slot_count()) {
+    console.error('Saved cassettes have an unsupported format.');
+    return;
+  }
+  const format = saved.version - 1, head = format ? 10 : 2, stride = format === 3 ? 7 : format === 2 ? 4 : 2;
+  const ptr = ex.sim_slot_io_ptr();
+  for (let i = 0; i < saved.slots.length; i++) {
+    const words = saved.slots[i];
+    if (!Array.isArray(words) || words.length < 2 || !Number.isInteger(words[1]) ||
+        words[1] < 0 || words[1] > 256 || words.length !== head + stride * words[1] ||
+        words.some((word) => !Number.isSafeInteger(word) || word < 0 || word > 0xffffffff)) {
+      console.error(`Saved cassette ${i + 1} has invalid data.`);
+      continue;
+    }
+    new Uint32Array(mem.buffer, ptr, words.length).set(words);
+    if (ex.sim_slot_import(i, format) !== 0) console.error(`Saved cassette ${i + 1} could not be restored.`);
+  }
+}
+
+function persistSavedSlots() {
+  const generation = ex.sim_slot_generation();
+  if (generation === storedSlotGeneration || generation === failedSlotGeneration) return;
+  try {
+    const slots = [];
+    for (let i = 0; i < ex.sim_slot_count(); i++) {
+      const ptr = ex.sim_slot_export(i), head = new Uint32Array(mem.buffer, ptr, 2);
+      if (head[1] > 256) throw new Error(`Cassette ${i + 1} has too many hits.`);
+      slots.push(Array.from(new Uint32Array(mem.buffer, ptr, 10 + 7 * head[1])));
+    }
+    localStorage.setItem(SLOT_STORAGE_KEY, JSON.stringify({ version: 4, slots }));
+    storedSlotGeneration = generation;
+  } catch (error) {
+    console.error('Could not persist saved cassettes in browser storage:', error);
+    failedSlotGeneration = generation;
+  }
+}
 
 /* ---- pad sounds, synthesised at 32 kHz ---- */
 function synth(i) {
@@ -88,10 +140,12 @@ function synth(i) {
 const names = ['KICK','SNARE','HAT','CLAP','BASS','TOM','BLEEP','ZAP'];
 
 async function boot() {
-  const res = await fetch('tape.wasm');
+  const res = await fetch('tape.wasm', { cache: 'no-store' });
   wasm = await WebAssembly.instantiate(await res.arrayBuffer(), {});
   ex = wasm.instance.exports; mem = ex.memory;
   ex.sim_init();
+  restoreSavedSlots();
+  storedSlotGeneration = ex.sim_slot_generation();
   for (let p = 0; p < 8; p++) {
     const s = synth(p), ptr = ex.sim_pad_ptr(p);
     const dst = new Int16Array(mem.buffer, ptr, s.length);
@@ -135,6 +189,7 @@ function loop(now) {
   ex.sim_input((kbKeys | msKeys | latchKeys) >>> 0, (kbBtn | msBtn | latchBtn) >>> 0, +knob.value);
   latchKeys = latchBtn = 0;
   ex.sim_update(now >>> 0);
+  persistSavedSlots();
   if (now - lastPaint >= 33) { lastPaint = now; paint(); updateLeds(ex.sim_leds()); }
   requestAnimationFrame(loop);
 }

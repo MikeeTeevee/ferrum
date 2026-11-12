@@ -96,13 +96,12 @@ static inline uint8_t retro_stripe_dither(int x, int y, int band)
     }
 }
 
-/* Tape pack: the supply reel shrinks and the take-up reel grows as the loop plays. */
-static void draw_retro_pixel_reel(uint8_t *fb, int cx, int cy, uint8_t phase, int pack)
+static void draw_retro_pixel_reel(uint8_t *fb, int cx, int cy, uint8_t phase)
 {
     oled_circle(fb, cx, cy, 6);
+    oled_circle(fb, cx, cy, 9);
     oled_fill_circle(fb, cx, cy, 4, 1);
     oled_fill_circle(fb, cx, cy, 2, 0);
-    if (pack > 0) oled_circle(fb, cx, cy, 6 + pack);
 
     /* Carve 4 rotating drive teeth (spaced by 64 phase units = 90 degrees) */
     for (int i = 0; i < 4; i++) {
@@ -137,7 +136,6 @@ void cassette_render(struct cassette *eng)
     int32_t turn = vel >> 7;
     turn = turn > 5120 ? 5120 : turn < -5120 ? -5120 : turn;
     eng->anim_angle_q8  = (uint16_t)(eng->anim_angle_q8 + turn);
-    eng->anim_spool_q16 = (uint16_t)(eng->anim_spool_q16 + (int16_t)(vel >> 9));
     uint8_t phase = (uint8_t)(eng->anim_angle_q8 >> 8);
 
     /* 1. Chunky Outer Cassette Shell (x: 12..115, y: 2..61) with Stepped Corners */
@@ -189,20 +187,15 @@ void cassette_render(struct cassette *eng)
     oled_line(oled_fb, 41, 19, 86, 19);
     oled_line(oled_fb, 41, 37, 86, 37);
 
-    /* 5. Center Tape Window Block with Shifting Spool Edge */
+    /* 5. Center tape window with a fixed, level top and bottom. */
     oled_fill_rect(oled_fb, 57, 22, 13, 13, 1);
-    int split_x = 57 + ((eng->anim_spool_q16 * 10) >> 16);
-    for (int y = 22; y < 35; y++) {
-        int slant = (y - 22) >> 2;
-        oled_clr_px(oled_fb, split_x + slant, y);
-        oled_clr_px(oled_fb, split_x + slant + 1, y);
-    }
+    oled_fill_rect(oled_fb, 66, 23, 4, 11, 0);
+    oled_fill_rect(oled_fb, 73, 22, 1, 13, 1);
 
     /* 6. Left & Right Toothed Pixel Reels */
-    int p = eng->progress_permille > 1000 ? 1000 : eng->progress_permille;
-    draw_retro_pixel_reel(oled_fb, 43, 28, phase, (3 * (1000 - p) + 500) / 1000);
+    draw_retro_pixel_reel(oled_fb, 43, 28, phase);
     uint8_t right_phase = (freak > 90) ? (uint8_t)(-phase) : phase;
-    draw_retro_pixel_reel(oled_fb, 84, 28, right_phase, (3 * p + 500) / 1000);
+    draw_retro_pixel_reel(oled_fb, 84, 28, right_phase);
 
     /* 7. Bottom Trapezoid Shield with 4 Capstan/Guide Pin Holes */
     for (int y = 47; y <= 60; y++) {
@@ -232,13 +225,13 @@ void cassette_render(struct cassette *eng)
 uint16_t cassette_lcd_pixel(const struct cassette *c, unsigned lx, unsigned ly)
 {
     static const uint16_t band_color[6] = {
-        RGB(255, 255, 255), RGB(216, 64, 44), RGB(240, 138, 36),
-        RGB(240, 230, 200), RGB(124, 216, 176), RGB(31, 138, 138)
+        RGB(238, 238, 238), RGB(210, 62, 231), RGB(186, 239, 97),
+        RGB(210, 62, 231), RGB(186, 239, 97), RGB(130, 59, 162)
     };
     int x = (int)((lx + 8) >> 1), y = (int)(ly >> 1);
     if (x >= CASSETTE_W || y >= CASSETTE_H || !oled_get(c->fb, x, y)) return 0x0000;
-    if (y >= 47) return RGB(170, 170, 176);
-    if (x >= 32 && x <= 95 && y >= 19 && y <= 37) return RGB(214, 224, 236);
+    if (y >= 47) return RGB(180, 161, 190);
+    if (x >= 32 && x <= 95 && y >= 19 && y <= 37) return RGB(225, 228, 213);
     if (x >= 20 && x <= 107 && y >= 9 && y <= 44) return band_color[label_band(y)];
-    return RGB(240, 230, 200);
+    return RGB(186, 239, 97);
 }

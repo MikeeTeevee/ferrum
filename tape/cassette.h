@@ -12,7 +12,7 @@ struct cassette {
     int32_t vel_q16;              /* tape speed: Q16, 1.0 = play, negative = reverse */
     uint8_t freak_u8;             /* 0..255 freak out amount */
     uint16_t progress_permille;   /* 0..1000 position in the loop */
-    uint16_t anim_angle_q8, anim_spool_q16;
+    uint16_t anim_angle_q8;
     uint8_t fb[CASSETTE_BYTES];
 };
 

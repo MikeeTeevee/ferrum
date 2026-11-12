@@ -17,13 +17,16 @@ enum {
     BTN_OCT_DOWN, BTN_OCT_UP, BTN_FX, BTN_SCL, BTN_ENV, BTN_LFO, BTN_EDIT,
     BTN_GLO, BTN_HOME, BTN_SAVE, BTN_ARP, BTN_SEQ, BTN_PLAY, BTN_REC
 };
-enum tape_page { PAGE_TAPE, PAGE_SHUTTLE, PAGE_PADFX, PAGE_TAPEFX, PAGE_COUNT };
+enum tape_page { PAGE_TAPE, PAGE_SHUTTLE, PAGE_PADFX, PAGE_TAPEFX, PAGE_SAMPLES, PAGE_SAVE, PAGE_SYNTH, PAGE_COUNT };
 enum { TAPE_SHUTTLE_CENTER = 13, TAPE_KEYS = 27, TAPE_UI_W = 240, TAPE_UI_H = 240 };
 
 struct tape_ui {
     struct tape *tape;
     struct cassette cass;
-    uint8_t page, sel_pad, transport, shuttle_key, save_cleared;
+    uint8_t page, sel_pad, transport, shuttle_key, save_cleared, save_entry, slot_sel;
+    uint8_t synth_selected, synth_bank;
+    uint8_t beat_grid;                         /* display only: beat markers on the progress bar */
+    uint16_t bpm;
     int8_t scrub_key;
     uint32_t prev_keys, prev_buttons, save_down_at;
     uint16_t marker_pos[TAPE_MAX_HITS];
