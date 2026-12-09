@@ -19,6 +19,7 @@ enum {
 };
 enum tape_page { PAGE_TAPE, PAGE_SHUTTLE, PAGE_PADFX, PAGE_TAPEFX, PAGE_SAMPLES, PAGE_SAVE, PAGE_SYNTH, PAGE_COUNT };
 enum { TAPE_SHUTTLE_CENTER = 13, TAPE_KEYS = 27, TAPE_UI_W = 240, TAPE_UI_H = 240 };
+enum { TAPE_SPLASH_MS = 5000 };
 
 struct tape_ui {
     struct tape *tape;
@@ -28,7 +29,11 @@ struct tape_ui {
     uint8_t beat_grid;                         /* display only: beat markers on the progress bar */
     uint16_t bpm;
     int8_t scrub_key;
-    uint32_t prev_keys, prev_buttons, save_down_at;
+    uint32_t prev_keys, prev_buttons, save_down_at, now_ms, synth_value_until;
+    uint32_t loop_wraps_seen;
+    uint32_t splash_started_at, splash_frame, splash_blocked_keys, splash_blocked_buttons;
+    uint8_t splash_active, splash_clock_started;
+    uint8_t synth_value_active, synth_value_bank, synth_value_index;
     uint16_t marker_pos[TAPE_MAX_HITS];
     uint8_t marker_pad[TAPE_MAX_HITS];
     unsigned marker_count;

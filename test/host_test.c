@@ -23,6 +23,14 @@ static int16_t tape_cache[TAPE_MAX_SECONDS * TAPE_RATE * 2];
 static FILE *wav;
 static uint32_t wav_frames;
 
+/* Existing instrument tests start after the startup screen. */
+static void init_normal_ui(struct tape_ui *ui, struct tape *tape)
+{
+    tape_ui_init(ui, tape);
+    ui->splash_active = 0;
+}
+#define tape_ui_init init_normal_ui
+
 static void make_samples(void)
 {
     double ph = 0;
@@ -487,25 +495,68 @@ static void test_cassette_art(void)
     memcpy(before, c.fb, sizeof before);
     CHECK(cassette_lcd_pixel(&c, 20 * 2 - 8, 2 * 2) == 0xbf6c, "cassette shell is lime");
     CHECK(cassette_lcd_pixel(&c, 20 * 2 - 8, 18 * 2) == 0xd1fc, "cassette label uses purple");
-    for (unsigned x = 57; x < 66; ++x)
-        CHECK(cassette_bit(&c, x, 22) && cassette_bit(&c, x, 34),
-              "central tape has level top and bottom at x=%u", x);
     CHECK(cassette_bit(&c, 43, 19) && cassette_bit(&c, 84, 19) &&
           cassette_bit(&c, 43, 37) && cassette_bit(&c, 84, 37),
           "both reels have equal aligned outer edges");
+    CHECK(cassette_bit(&c, 55, 28) && !cassette_bit(&c, 70, 28),
+          "left tape arc starts full and right arc starts empty");
     c.progress_permille = 1000;
     cassette_render(&c);
-    CHECK(!memcmp(before, c.fb, sizeof before), "tape progress does not change reel geometry");
+    CHECK(!cassette_bit(&c, 55, 28) && cassette_bit(&c, 70, 28),
+          "tape arcs exchange fullness at the end of the loop");
+    c.progress_permille = 0;
+    cassette_render(&c);
+    CHECK(!memcmp(before, c.fb, sizeof before), "returning to the start restores reel fullness");
     c.vel_q16 = 65536;
     for (unsigned i = 0; i < 10; ++i) cassette_render(&c);
     CHECK(memcmp(before, c.fb, sizeof before), "reels animate during playback");
-    for (unsigned x = 57; x < 66; ++x)
-        CHECK(cassette_bit(&c, x, 22) && cassette_bit(&c, x, 34),
-              "central tape edges remain level during playback");
     c.vel_q16 = 0;
     memcpy(before, c.fb, sizeof before);
     cassette_render(&c);
     CHECK(!memcmp(before, c.fb, sizeof before), "cassette animation stops with transport");
+}
+
+static void test_cassette_loop_glitch(void)
+{
+    static struct tape_ui ui;
+    int32_t out[B * 2];
+    fresh(5);
+    tape_ui_init(&ui, &tp);
+    tape_ui_frame(&ui);
+
+    for (unsigned reverse = 0; reverse < 2; ++reverse) {
+        int32_t speed = reverse ? -65536 : 65536;
+        tape_key_speed(&tp, 1, speed);
+        tp.speed_q16 = tp.base_speed = speed;
+        tp.pos = reverse ? 1 : tp.length - 1;
+        tp.frac = 0;
+        uint32_t wraps = tp.loop_wraps;
+        tape_render(&tp, out);
+        CHECK(tp.loop_wraps == wraps + 1, "%s crossing reports a loop",
+              reverse ? "reverse" : "forward");
+        for (unsigned frame = 0; frame < 5; ++frame) {
+            struct cassette normal = ui.cass;
+            normal.progress_permille = (uint16_t)tape_progress_permille(&tp);
+            normal.vel_q16 = tp.speed_q16;
+            normal.freak_u8 = tp.freak;
+            normal.glitch_frames = 0;
+            cassette_render(&normal);
+            tape_ui_frame(&ui);
+            CHECK((memcmp(normal.fb, ui.cass.fb, sizeof normal.fb) != 0) == (frame < 4),
+                  "loop glitch is visible for exactly four frames, frame %u", frame);
+        }
+    }
+
+    uint32_t wraps = tp.loop_wraps;
+    tp.grain_enabled = 1;
+    tp.grain_active = 0;
+    tp.pos = tp.length - 1;
+    tp.speed_q16 = tp.base_speed = 65536;
+    tape_key_speed(&tp, 1, 65536);
+    tape_render(&tp, out);
+    tape_ui_frame(&ui);
+    CHECK(tp.loop_wraps == wraps && !ui.cass.glitch_frames,
+          "micro-loop and repositioning do not trigger the tape-loop glitch");
 }
 
 static void test_shuttle_and_ui(void)
@@ -951,6 +1002,211 @@ static void test_bias_synth(void)
           "shortened synth note remains valid for cassette import");
 }
 
+static void test_synth_live_edits(void)
+{
+    int32_t baseline[B * 2], out[B * 2];
+    for (unsigned recording = 0; recording < 2; ++recording) {
+        for (unsigned edited = 0; edited < 2; ++edited) {
+            fresh(5);
+            struct tape_ui ui;
+            struct tape_controls c = {0};
+            tape_ui_init(&ui, &tp);
+            c.buttons = 1U << BTN_ENV; tape_ui_update(&ui, &c, 1);
+            c.buttons = 0;
+            if (recording) {
+                ui.transport = TAPE_PLAY;
+                tp.rec = 1;
+                tp.speed_q16 = tp.base_speed = 65536;
+            }
+            c.keys = (1U << 2) | (1U << 10);
+            tape_ui_update(&ui, &c, 2);
+            CHECK(run(0.15) > 100, "synth is audible with recording %s",
+                  recording ? "on" : "off and transport stopped");
+            if (edited) {
+                c.encoders[0] = 3;
+                c.encoders[1] = 30;
+            }
+            tape_ui_update(&ui, &c, 3);
+            tape_render(&tp, out);
+            if (!edited) memcpy(baseline, out, sizeof baseline);
+            else CHECK(memcmp(baseline, out, sizeof baseline) != 0,
+                       "held synth voices respond to edits with recording %s",
+                       recording ? "on" : "off");
+            memset(c.encoders, 0, sizeof c.encoders);
+            c.keys = 0; tape_ui_update(&ui, &c, 4);
+            tape_render(&tp, out);
+            CHECK(tp.nhits == (recording ? 2 : 0),
+                  "live playing only dubs notes when recording");
+            if (recording && edited)
+                CHECK(tp.hit[0].ratio == 1 && tp.hit[0].synth.flux == 71,
+                      "recorded notes retain the key-down patch after live edits");
+        }
+    }
+}
+
+static void test_synth_motion_live_edits(void)
+{
+    int32_t baseline[B * 2], settled[B * 2], out[B * 2];
+    for (unsigned control = 0; control < 5; ++control) {
+        for (unsigned edited = 0; edited < 2; ++edited) {
+            fresh(5);
+            struct tape_ui ui;
+            struct tape_controls c = {0};
+            tape_ui_init(&ui, &tp);
+            c.buttons = 1U << BTN_ENV;
+            tape_ui_update(&ui, &c, 1);
+            c.buttons = 0;
+            c.encoders[5] = 3;
+            tape_ui_update(&ui, &c, 2);
+            c.encoders[5] = 0;
+            tp.synth_feedback = 0;
+            if (control == 1) tp.synth_flux_env = 100;
+            if (control == 3) tp.synth_filter_env = 100;
+            ui.transport = TAPE_PLAY;
+            tp.rec = 1;
+            tp.speed_q16 = tp.base_speed = 65536;
+            c.keys = 1U << 5;
+            tape_ui_update(&ui, &c, 3);
+            run(1.3);
+            if (edited) c.encoders[control] = control == 1 || control == 3 ? 40 : 20;
+            tape_ui_update(&ui, &c, 4);
+            tape_render(&tp, out);
+            if (!edited) memcpy(baseline, out, sizeof baseline);
+            else {
+                double difference = 0;
+                for (unsigned i = 0; i < B; ++i)
+                    difference += fabs((out[2 * i] - baseline[2 * i]) / 256.0);
+                CHECK(difference / B > 20, "motion E%u audibly affects an already sustained note (%.1f)",
+                      control, difference / B);
+            }
+            if (control < 4) {
+                run(4.1);
+                tape_render(&tp, out);
+                if (!edited) memcpy(settled, out, sizeof settled);
+                else CHECK(!memcmp(settled, out, sizeof settled),
+                           "motion E%u envelope returns to the base sound", control);
+            }
+            memset(c.encoders, 0, sizeof c.encoders);
+            c.keys = 0;
+            tape_ui_update(&ui, &c, 5);
+            tape_render(&tp, out);
+            CHECK(tp.nhits == 1 && tp.hit[0].synth.flux_env == (control == 1 ? 100 : 0) &&
+                  tp.hit[0].synth.filter_env == (control == 3 ? 100 : 0) &&
+                  tp.hit[0].synth.flux_decay == 63 && tp.hit[0].synth.filter_decay == 63 &&
+                  tp.hit[0].synth.core_balance == 128,
+                  "motion E%u live edit leaves the recorded key-down patch unchanged", control);
+        }
+    }
+    for (unsigned control = 1; control <= 3; control += 2) {
+        for (unsigned edited = 0; edited < 2; ++edited) {
+            fresh(5);
+            struct tape_ui ui;
+            struct tape_controls c = {0};
+            tape_ui_init(&ui, &tp);
+            c.buttons = 1U << BTN_ENV;
+            tape_ui_update(&ui, &c, 1);
+            c.buttons = 0; c.encoders[5] = 3; c.keys = 1U << 5;
+            tape_ui_update(&ui, &c, 2);
+            c.encoders[5] = 0;
+            run(0.1);
+            if (edited) c.encoders[control] = 40;
+            tape_ui_update(&ui, &c, 3);
+            tape_render(&tp, out);
+            if (!edited) memcpy(baseline, out, sizeof baseline);
+            else CHECK(!memcmp(baseline, out, sizeof baseline),
+                       "motion E%u decay alone does not modulate a zero amount", control);
+        }
+    }
+}
+
+static void test_synth_edit_smoothing(void)
+{
+    static const struct { unsigned bank, control; int delta; } edits[] = {
+        {0, 0, 2}, {0, 1, 30}, {0, 2, 30}, {0, 3, 30}, {0, 4, 30},
+        {1, 0, 30}, {1, 1, 30}, {1, 2, 30}, {1, 3, 30},
+        {2, 0, 30}, {2, 1, 30}, {2, 3, 30}, {2, 4, 30},
+        {3, 0, 20}, {3, 1, 30}, {3, 2, 20}, {3, 3, 30}, {3, 4, 30}
+    };
+    int32_t baseline[B * 2], out[B * 2];
+    for (unsigned e = 0; e < sizeof edits / sizeof edits[0]; ++e) {
+        for (unsigned changed = 0; changed < 2; ++changed) {
+            fresh(5);
+            struct tape_ui ui;
+            struct tape_controls c = {0};
+            tape_ui_init(&ui, &tp);
+            tp.synth_flux_env = 80;
+            tp.synth_filter_env = 80;
+            tp.synth_shimmer = 80;
+            c.buttons = 1U << BTN_ENV;
+            tape_ui_update(&ui, &c, 1);
+            c.buttons = 0;
+            c.encoders[5] = (int16_t)edits[e].bank;
+            c.keys = 1U << 5;
+            tape_ui_update(&ui, &c, 2);
+            c.encoders[5] = 0;
+            run(0.2);
+            if (edits[e].bank == 0 && edits[e].control == 4) {
+                c.keys = 0;
+                tape_ui_update(&ui, &c, 3);
+                run(0.1);
+            }
+            if (changed) c.encoders[edits[e].control] = (int16_t)edits[e].delta;
+            tape_ui_update(&ui, &c, 4);
+            tape_render(&tp, out);
+            if (!changed) memcpy(baseline, out, sizeof baseline);
+            else CHECK(out[0] == baseline[0] && out[1] == baseline[1],
+                       "synth bank %u E%u starts an edit without a waveform jump",
+                       edits[e].bank, edits[e].control);
+        }
+    }
+
+    for (unsigned changed = 0; changed < 2; ++changed) {
+        fresh(5);
+        tp.synth_keys = 1U << 5;
+        run(0.2);
+        tp.synth_flux = 130;
+        tape_render(&tp, out);
+        if (changed) tp.synth_flux = 230;
+        tape_render(&tp, out);
+        if (!changed) memcpy(baseline, out, sizeof baseline);
+        else CHECK(out[0] == baseline[0] && out[1] == baseline[1],
+                   "consecutive synth edits remain continuous");
+    }
+
+    for (unsigned evict = 0; evict < 2; ++evict) {
+        fresh(5);
+        tp.synth_keys = 1U << 5;
+        run(0.2);
+        tp.synth_flux = 200; tape_render(&tp, out);
+        tp.synth_flux = 71; tape_render(&tp, out);
+        if (evict) {
+            unsigned target = TAPE_SYNTH_WAVES;
+            for (unsigned i = 0; i < TAPE_SYNTH_WAVES; ++i) {
+                struct tape_synth_wave *wave = &tp.synth_wave[0][i];
+                if (wave->valid && wave->flux == 200) target = i;
+                if (wave->valid && wave->flux == 71) wave->valid = 0;
+            }
+            CHECK(target < TAPE_SYNTH_WAVES, "target synth waveform is cached");
+            if (target < TAPE_SYNTH_WAVES) tp.synth_wave_next[0] = (uint8_t)target;
+        }
+        tp.synth_flux = 200;
+        tape_render(&tp, out);
+        if (!evict) memcpy(baseline, out, sizeof baseline);
+        else CHECK(!memcmp(baseline, out, sizeof baseline),
+                   "crossfade protects its target waveform from cache replacement");
+    }
+
+    fresh(5);
+    tp.synth_keys = 1U << 5;
+    run(0.2);
+    unsigned pre = tp.hall.pre_p;
+    tp.synth_reverb = 255;
+    tape_render(&tp, out);
+    CHECK(tp.hall.pre[pre] == 0 &&
+          tp.hall.pre[(pre + B - 1) % TAPE_PREDELAY_FRAMES] != 0,
+          "synth reverb send ramps into the hall");
+}
+
 /* Retriggering a sounding key must not cut it off: output stays continuous. */
 static void test_synth_retrigger_smooth(void)
 {
@@ -1259,6 +1515,115 @@ static void banded_paint_matches(const struct tape_ui *ui)
     CHECK(same, "16-row bands match a full-frame paint");
 }
 
+static void test_bias_knob_render(void)
+{
+    fresh(5);
+    static struct tape_ui ui;
+    static uint16_t px[240 * 240];
+    tape_ui_init(&ui, &tp);
+    ui.page = PAGE_SYNTH;
+    tape_ui_paint(&ui, 0, 240, px);
+    unsigned idle_knob_pixels = 0, parameter_pixels = 0;
+    for (unsigned y = 74; y < 121; ++y)
+        for (unsigned x = 128; x < 240; ++x)
+            if (px[y * 240 + x] != 0) ++idle_knob_pixels;
+    for (unsigned y = 52; y < 128; ++y)
+        for (unsigned x = 6; x < 124; ++x)
+            if (px[y * 240 + x] == 0xef5d) ++parameter_pixels;
+    CHECK(idle_knob_pixels == 0 && parameter_pixels > 0,
+          "BIAS HEAD idles on the parameter text view");
+
+    struct tape_controls c = {0};
+    c.encoders[1] = 1;
+    tape_ui_update(&ui, &c, 100);
+    tape_ui_paint(&ui, 0, 240, px);
+    static const unsigned dial_x[5] = { 40, 82, 121, 160, 202 };
+    static const unsigned dial_grid_x[5] = { 13, 27, 40, 53, 67 };
+    unsigned dial_count = 0, popup_pixels = 0, param_title_pixels = 0;
+    unsigned lime_pixels = 0, track_pixels = 0, rim_pixels = 0, cap_pixels = 0;
+    unsigned needle_pixels = 0, partial_macroblocks = 0, edge_pixels = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        unsigned dial_pixels = 0;
+        for (unsigned y = 66; y < 121; ++y)
+            for (unsigned x = dial_x[i] - 20; x < dial_x[i] + 20; ++x)
+                if (px[y * 240 + x] != 0) ++dial_pixels;
+        if (dial_pixels > 100) ++dial_count;
+    }
+    for (unsigned y = 66; y < 121; ++y)
+        for (unsigned x = 0; x < 240; ++x) {
+            uint16_t color = px[y * 240 + x];
+            if (color == 0xb78a) ++lime_pixels;
+            if (color == 0x3186) ++track_pixels;
+            if (color == 0xb4d8) ++rim_pixels;
+            if (color == 0x18c3) ++cap_pixels;
+            if (color == 0xffff) ++needle_pixels;
+        }
+    for (unsigned y = 66; y < 120; y += 3)
+        for (unsigned x = 0; x < 240; x += 3) {
+            uint16_t color = px[y * 240 + x];
+            for (unsigned dy = 0; dy < 3; ++dy)
+                for (unsigned dx = 0; dx < 3; ++dx)
+                    if (px[(y + dy) * 240 + x + dx] != color) ++partial_macroblocks;
+        }
+    for (unsigned y = 66; y < 121; ++y)
+        for (unsigned x = 0; x < 12; ++x)
+            if (px[y * 240 + x] != 0 || px[y * 240 + 228U + x] != 0) ++edge_pixels;
+    unsigned gap_pixels = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        for (unsigned gx = dial_grid_x[i] + 6U; gx < dial_grid_x[i + 1] - 5U; ++gx)
+            for (unsigned y = 96; y < 99; ++y)
+                for (unsigned x = gx * 3U; x < gx * 3U + 3U; ++x)
+                    if (px[y * 240 + x] != 0) ++gap_pixels;
+    for (unsigned y = 52; y < 77; ++y)
+        for (unsigned x = 6; x < 124; ++x)
+            if (px[y * 240 + x] == 0xef5d) ++param_title_pixels;
+    for (unsigned y = 188; y < 204; ++y)
+        for (unsigned x = 185; x < 240; ++x)
+            if (px[y * 240 + x] != 0) ++popup_pixels;
+    CHECK(dial_count == 5, "adjusting a synth encoder shows all five dials");
+    CHECK(lime_pixels, "chunky knob active arc uses lime");
+    CHECK(track_pixels, "chunky knob inactive arc uses gray");
+    CHECK(rim_pixels, "chunky knob cap uses a lavender rim");
+    CHECK(cap_pixels, "chunky knob cap uses a dark fill");
+    CHECK(needle_pixels, "chunky knob pointer uses white");
+    CHECK(partial_macroblocks == 0, "knob graphics align to solid 3x3 macro-pixels");
+    CHECK(edge_pixels == 0, "knob row keeps clear margins at both display edges");
+    CHECK(gap_pixels == 0, "knobs have clear gaps between adjacent outer rings");
+    CHECK(param_title_pixels == 0, "dial view replaces parameter text");
+    CHECK(popup_pixels > 0, "adjusting a synth encoder shows a large value popup");
+
+    c.encoders[1] = 0;
+    tape_ui_update(&ui, &c, 2700);
+    tape_ui_paint(&ui, 0, 240, px);
+    popup_pixels = 0;
+    idle_knob_pixels = 0;
+    for (unsigned y = 188; y < 204; ++y)
+        for (unsigned x = 185; x < 240; ++x)
+            if (px[y * 240 + x] != 0) ++popup_pixels;
+    for (unsigned y = 74; y < 121; ++y)
+        for (unsigned x = 128; x < 240; ++x)
+            if (px[y * 240 + x] != 0) ++idle_knob_pixels;
+    CHECK(popup_pixels == 0 && idle_knob_pixels == 0,
+          "synth returns to the text view after its timeout");
+
+    ui.synth_bank = 2;
+    c.encoders[4] = 1;
+    tape_ui_update(&ui, &c, 2800);
+    tp.synth_capstan_drag = 0;
+    tape_ui_paint(&ui, 0, 240, px);
+    unsigned e4_dial_pixels = 0;
+    for (unsigned y = 66; y < 121; ++y)
+        for (unsigned x = 182; x < 222; ++x)
+            if (px[y * 240 + x] != 0) ++e4_dial_pixels;
+    CHECK(e4_dial_pixels > 100, "BIAS HEAD draws the E4 shimmer dial");
+    uint16_t off = px[97 * 240 + 121];
+    CHECK(off == 0x3186, "capstan OFF uses a flat inactive-color square");
+    tp.synth_capstan_drag = 1;
+    tape_ui_paint(&ui, 0, 240, px);
+    CHECK(off != px[97 * 240 + 121] && px[97 * 240 + 121] == 0xb78a,
+          "capstan ON uses a flat lime square");
+}
+
 static void demo(const char *wav_path, const char *shot_dir)
 {
     fresh(6);
@@ -1328,9 +1693,63 @@ static void demo(const char *wav_path, const char *shot_dir)
     printf("demo: %.1f s written, peak %.0f/32768\n", wav_frames / 44100.0, peak_abs);
 }
 
+#undef tape_ui_init
+static void test_startup_screen(void)
+{
+    static struct tape_ui ui;
+    static uint16_t idle[240 * 240], glitch[240 * 240];
+    struct tape_controls c = {0};
+    fresh(5);
+    tape_ui_init(&ui, &tp);
+    CHECK(ui.splash_active, "startup screen is shown after initialization");
+    tape_ui_update(&ui, &c, UINT32_MAX - 1000U);
+    tape_ui_paint(&ui, 0, 240, idle);
+    banded_paint_matches(&ui);
+    unsigned lime = 0, purple = 0;
+    for (unsigned i = 0; i < 240 * 240; ++i) {
+        lime += idle[i] == 0xbfe9;
+        purple += idle[i] == 0xc97f;
+    }
+    CHECK(lime > 3000 && purple > 100, "startup logo has lime and purple artwork");
+    unsigned softened = 0;
+    for (unsigned y = 154; y < 195; ++y)
+        for (unsigned x = 46; x < 198; ++x) {
+            uint16_t pixel = idle[y * 240 + x];
+            if (pixel != 0 && pixel != 0x0841 && pixel != 0xbfe9 && pixel != 0xc97f) ++softened;
+        }
+    CHECK(softened > 100, "startup wordmark has antialiased edges");
+    CHECK(idle[184 * 240 + 157] == 0xbfe9 && idle[184 * 240 + 173] == 0xbfe9 &&
+          idle[184 * 240 + 190] == 0xbfe9 && idle[184 * 240 + 164] != 0xbfe9 &&
+          idle[184 * 240 + 181] != 0xbfe9, "wordmark m has three distinct stems");
+    for (unsigned i = 0; i < 22; ++i) tape_ui_frame(&ui);
+    tape_ui_paint(&ui, 0, 240, glitch);
+    CHECK(memcmp(idle, glitch, sizeof idle) != 0, "startup logo animates");
+    banded_paint_matches(&ui);
+    tape_ui_update(&ui, &c, UINT32_MAX - 1000U + TAPE_SPLASH_MS - 1U);
+    CHECK(ui.splash_active, "startup screen remains visible before timeout");
+    tape_ui_update(&ui, &c, UINT32_MAX - 1000U + TAPE_SPLASH_MS);
+    CHECK(!ui.splash_active && ui.page == PAGE_TAPE, "timeout opens home, including across clock wrap");
+
+    tape_ui_init(&ui, &tp);
+    c.buttons = 1U << BTN_SAVE;
+    tape_ui_update(&ui, &c, 500);
+    CHECK(!ui.splash_active && ui.page == PAGE_TAPE, "panel button skips without opening its page");
+    tape_ui_update(&ui, &c, 2000);
+    CHECK(ui.page == PAGE_TAPE && !ui.save_cleared, "held skip button cannot clear the tape");
+    c.buttons = 0; tape_ui_update(&ui, &c, 2001);
+    c.buttons = 1U << BTN_SAVE; tape_ui_update(&ui, &c, 2002);
+    CHECK(ui.page == PAGE_SAVE, "button works after release and repress");
+
+    tape_ui_init(&ui, &tp);
+    c.buttons = 0; c.keys = 1;
+    tape_ui_update(&ui, &c, 0);
+    CHECK(!ui.splash_active && tp.voice[0].active == 0, "keyboard key skips without triggering a pad");
+}
+
 int main(int argc, char **argv)
 {
     make_samples();
+    test_startup_screen();
     test_dub_and_loop();
     test_per_hit_decay();
     test_pad_edge_fades();
@@ -1344,10 +1763,15 @@ int main(int argc, char **argv)
     test_cassette_pad_settings();
     test_sample_page();
     test_cassette_art();
+    test_cassette_loop_glitch();
     test_shuttle_and_ui();
     test_micro_loop();
     test_micro_loop_position_control();
     test_bias_synth();
+    test_synth_live_edits();
+    test_synth_motion_live_edits();
+    test_synth_edit_smoothing();
+    test_bias_knob_render();
     test_synth_retrigger_smooth();
     test_instrument_selection();
     test_bias_reference_sound();

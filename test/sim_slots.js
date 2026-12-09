@@ -5,7 +5,8 @@ const { performance } = require('node:perf_hooks');
 
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('sim\\tape.wasm'))).exports;
 wasm.sim_init();
-const io = new Uint32Array(wasm.memory.buffer, wasm.sim_slot_io_ptr(), 2 + 8 + 7 * 256);
+wasm.sim_skip_splash();
+const io = new Uint32Array(wasm.memory.buffer, wasm.sim_slot_io_ptr(), 2 + 8 + 9 * 256);
 const mixes = Array(8).fill(200);
 function importSlot(slot, format, words) {
     io.fill(0);
@@ -14,8 +15,8 @@ function importSlot(slot, format, words) {
 }
 function exportSlot(slot) {
     const ptr = wasm.sim_slot_export(slot);
-    const words = new Uint32Array(wasm.memory.buffer, ptr, 2 + 8 + 7);
-    return Array.from(words.slice(0, 10 + 7 * words[1]));
+    const words = new Uint32Array(wasm.memory.buffer, ptr, 2 + 8 + 9);
+    return Array.from(words.slice(0, 10 + 9 * words[1]));
 }
 importSlot(0, 0, [5, 1, 100, 100 << 8]);
 assert.equal(exportSlot(0)[10], 100);
@@ -23,14 +24,23 @@ importSlot(1, 1, [5, 1, ...mixes, 101, 100 << 8]);
 assert.equal(exportSlot(1)[10], 101);
 const legacy = [102, 8 | (100 << 8) | (12 << 16) | (3 << 24), 87 | (78 << 8), 5000];
 importSlot(2, 2, [5, 1, ...mixes, ...legacy]);
-assert.deepEqual(exportSlot(2).slice(10), [...legacy, 0, 0, 0]);
+assert.deepEqual(exportSlot(2).slice(10), [...legacy, 0, 0, 0, 0, 0]);
 const rich = [103, 8 | (100 << 8) | (7 << 16) | (2 << 24), 77 | (41 << 8), 7000,
     1 | (71 << 8) | (51 << 16) | (26 << 24),
     52 | (123 << 8) | (56 << 16) | (58 << 24), 89].map(x => x >>> 0);
 importSlot(3, 3, [5, 1, ...mixes, ...rich]);
-assert.deepEqual(exportSlot(3).slice(10), rich);
+assert.deepEqual(exportSlot(3).slice(10), [...rich, 0, 0]);
 io.set([5, 1, ...mixes, ...rich]); io[14] = 2;
 assert.equal(wasm.sim_slot_import(4, 3), -1);
+const motion = [...rich];
+motion[4] = (motion[4] & ~255) | 2;
+motion.push((0x81 | (255 << 8) | (127 << 16) | (63 << 24)) >>> 0, 128);
+importSlot(4, 4, [5, 1, ...mixes, ...motion]);
+assert.deepEqual(exportSlot(4).slice(10), motion);
+io.set([5, 1, ...mixes, ...motion]); io[17] = (io[17] & ~255) | 128;
+assert.equal(wasm.sim_slot_import(5, 4), -1);
+io.set([5, 1, ...mixes, ...motion]); io[18] = 256;
+assert.equal(wasm.sim_slot_import(5, 4), -1);
 io.set([5, 1, ...mixes, ...rich]); io[16] = 0x100;
 assert.equal(wasm.sim_slot_import(4, 3), -1);
 
@@ -47,4 +57,4 @@ const steady = (performance.now() - steadyStart) / 200;
 const audio = new Float32Array(wasm.memory.buffer, wasm.sim_audio_ptr(), 256);
 assert(audio.every(x => Number.isFinite(x) && x >= -1 && x <= 1));
 assert(audio.some(x => Math.abs(x) > 0.01));
-console.log(`Slot formats 1–4 passed; 27 voices: first block ${first.toFixed(2)} ms, steady ${steady.toFixed(2)} ms/block`);
+console.log(`Slot formats 1–5 passed; 27 voices: first block ${first.toFixed(2)} ms, steady ${steady.toFixed(2)} ms/block`);

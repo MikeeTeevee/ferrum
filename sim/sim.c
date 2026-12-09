@@ -12,7 +12,7 @@ static struct tape_ui ui;
 static struct tape_controls ctl;
 static int16_t tape_cache[TAPE_MAX_SECONDS * TAPE_RATE * 2];
 static int16_t pad_pcm[TAPE_PADS][PAD_MAX];
-static uint32_t slot_io[2 + TAPE_PADS + 7 * TAPE_MAX_HITS];
+static uint32_t slot_io[2 + TAPE_PADS + 9 * TAPE_MAX_HITS];
 static struct tape_pad_mix slot_mix[TAPE_PADS];
 static struct tape_hit slot_hits[TAPE_MAX_HITS];
 static uint16_t pixels[TAPE_UI_W * TAPE_UI_H];
@@ -42,7 +42,7 @@ EXPORT("sim_pad_commit") void sim_pad_commit(unsigned pad, unsigned frames)
 EXPORT("sim_slot_count") unsigned sim_slot_count(void) { return TAPE_SAVE_SLOTS; }
 EXPORT("sim_slot_io_ptr") uint32_t *sim_slot_io_ptr(void) { return slot_io; }
 EXPORT("sim_slot_generation") uint32_t sim_slot_generation(void) { return tape.slot_generation; }
-/* Version 4: length, count, pad mixes, then seven words per hit. */
+/* Version 5: length, count, pad mixes, then nine words per hit. */
 EXPORT("sim_slot_export") uint32_t *sim_slot_export(unsigned index)
 {
     memset(slot_io, 0, sizeof slot_io);
@@ -55,7 +55,7 @@ EXPORT("sim_slot_export") uint32_t *sim_slot_export(unsigned index)
             slot_io[2 + p] = slot->mix[p].level | ((uint32_t)slot->mix[p].reverb << 8) |
                              ((uint32_t)slot->mix[p].delay << 16) | ((uint32_t)(uint8_t)slot->mix[p].pitch << 24);
         for (unsigned i = 0; i < count; ++i) {
-            unsigned base = 2 + TAPE_PADS + i * 7;
+            unsigned base = 2 + TAPE_PADS + i * 9;
             const struct tape_hit *hit = &slot->hit[i];
             slot_io[base] = hit->pos;
             slot_io[base + 1] = hit->pad | ((uint32_t)hit->vel << 8) |
@@ -67,6 +67,10 @@ EXPORT("sim_slot_export") uint32_t *sim_slot_export(unsigned index)
             slot_io[base + 5] = hit->synth.release | ((uint32_t)hit->synth.lag << 8) |
                                 ((uint32_t)hit->synth.resonance << 16) | ((uint32_t)hit->synth.gap << 24);
             slot_io[base + 6] = hit->synth.feedback;
+            slot_io[base + 7] = (uint8_t)hit->synth.flux_env | ((uint32_t)hit->synth.flux_decay << 8) |
+                                ((uint32_t)(uint8_t)hit->synth.filter_env << 16) |
+                                ((uint32_t)hit->synth.filter_decay << 24);
+            slot_io[base + 8] = hit->synth.core_balance;
         }
     }
     return slot_io;
@@ -77,8 +81,8 @@ EXPORT("sim_slot_import") int sim_slot_import(unsigned index, int format)
     if (index >= TAPE_SAVE_SLOTS || count > TAPE_MAX_HITS) return -1;
     if (!seconds && !count) return tape_slot_import(&tape, index, 0, NULL, 0, NULL);
     if (seconds < TAPE_MIN_SECONDS || seconds > TAPE_MAX_SECONDS) return -1;
-    if (format < 0 || format > 3) return -1;
-    unsigned base = format ? 2 + TAPE_PADS : 2, stride = format == 3 ? 7 : format == 2 ? 4 : 2;
+    if (format < 0 || format > 4) return -1;
+    unsigned base = format ? 2 + TAPE_PADS : 2, stride = format == 4 ? 9 : format == 3 ? 7 : format == 2 ? 4 : 2;
     for (unsigned p = 0; format && p < TAPE_PADS; ++p) {
         uint32_t m = slot_io[2 + p];
         int pitch = (int8_t)(m >> 24);
@@ -89,7 +93,9 @@ EXPORT("sim_slot_import") int sim_slot_import(unsigned index, int format)
         uint32_t packed = slot_io[base + 1 + i * stride];
         if (format < 2 && (packed & 0xffff0000U)) return -1;
         if (format >= 2 && (slot_io[base + 2 + i * stride] & 0xffff0000U)) return -1;
-        if (format == 3 && (slot_io[base + 6 + i * stride] & 0xffffff00U)) return -1;
+        if (format >= 3 && (slot_io[base + 6 + i * stride] & 0xffffff00U)) return -1;
+        if (format == 3 && (slot_io[base + 4 + i * stride] & 255U) > 1) return -1;
+        if (format == 4 && (slot_io[base + 8 + i * stride] & 0xffffff00U)) return -1;
         memset(&slot_hits[i], 0, sizeof slot_hits[i]);
         slot_hits[i].pos = slot_io[base + i * stride];
         slot_hits[i].pad = (uint8_t)packed;
@@ -101,11 +107,22 @@ EXPORT("sim_slot_import") int sim_slot_import(unsigned index, int format)
             slot_hits[i].tone = (uint8_t)(slot_io[base + 2 + i * stride] >> 8);
             slot_hits[i].duration = slot_io[base + 3 + i * stride];
         }
-        if (format == 3) {
+        if (format >= 3) {
             uint32_t a = slot_io[base + 4 + i * stride], b = slot_io[base + 5 + i * stride];
-            slot_hits[i].synth = (struct tape_synth_extra){ (uint8_t)a, (uint8_t)(a >> 8),
-                (uint8_t)(a >> 16), (uint8_t)(a >> 24), (uint8_t)b, (uint8_t)(b >> 8),
-                (uint8_t)(b >> 16), (uint8_t)(b >> 24), (uint8_t)slot_io[base + 6 + i * stride] };
+            slot_hits[i].synth = (struct tape_synth_extra){
+                .version = (uint8_t)a, .flux = (uint8_t)(a >> 8), .detune = (uint8_t)(a >> 16),
+                .attack = (uint8_t)(a >> 24), .release = (uint8_t)b, .lag = (uint8_t)(b >> 8),
+                .resonance = (uint8_t)(b >> 16), .gap = (uint8_t)(b >> 24),
+                .feedback = (uint8_t)slot_io[base + 6 + i * stride]
+            };
+        }
+        if (format == 4) {
+            uint32_t a = slot_io[base + 7 + i * stride];
+            slot_hits[i].synth.flux_env = (int8_t)a;
+            slot_hits[i].synth.flux_decay = (uint8_t)(a >> 8);
+            slot_hits[i].synth.filter_env = (int8_t)(a >> 16);
+            slot_hits[i].synth.filter_decay = (uint8_t)(a >> 24);
+            slot_hits[i].synth.core_balance = (uint8_t)slot_io[base + 8 + i * stride];
         }
     }
     return tape_slot_import(&tape, index, seconds, slot_hits, count, format ? slot_mix : NULL);
@@ -114,6 +131,12 @@ EXPORT("sim_slot_import") int sim_slot_import(unsigned index, int format)
 EXPORT("sim_input") void sim_input(uint32_t keys, uint32_t buttons, unsigned knob)
 {
     ctl.keys = keys; ctl.buttons = buttons; ctl.knob = (uint16_t)knob;
+}
+EXPORT("sim_skip_splash") int sim_skip_splash(void)
+{
+    if (!ui.splash_active) return 0;
+    ui.splash_active = 0;
+    return 1;
 }
 EXPORT("sim_encoder") void sim_encoder(unsigned i, int delta)
 {

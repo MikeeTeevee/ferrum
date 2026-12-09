@@ -114,6 +114,27 @@ static void draw_retro_pixel_reel(uint8_t *fb, int cx, int cy, uint8_t phase)
     }
 }
 
+static void draw_tape_packs(uint8_t *fb, uint16_t progress_permille)
+{
+    const int min_r2 = 11 * 11, max_r2 = 25 * 25;
+    unsigned progress = progress_permille > 1000 ? 1000 : progress_permille;
+    unsigned left_r2 = (unsigned)max_r2 * 1000U -
+                       progress * (unsigned)(max_r2 - min_r2);
+    unsigned right_r2 = (unsigned)min_r2 * 1000U +
+                        progress * (unsigned)(max_r2 - min_r2);
+
+    for (int y = 20; y < 37; ++y) {
+        int dy = y - 28;
+        for (int x = 53; x <= 74; ++x) {
+            int dx_left = x - 43, dx_right = x - 84;
+            unsigned left_d2 = (unsigned)(dx_left * dx_left + dy * dy);
+            unsigned right_d2 = (unsigned)(dx_right * dx_right + dy * dy);
+            if (left_d2 * 1000U <= left_r2 || right_d2 * 1000U <= right_r2)
+                oled_px(fb, x, y);
+        }
+    }
+}
+
 static int label_band(int y)
 {
     if (y < 17) return 0;
@@ -122,6 +143,23 @@ static int label_band(int y)
     if (y < 32) return 3;
     if (y < 37) return 4;
     return 5;
+}
+
+static void draw_loop_glitch(uint8_t *fb, unsigned frames)
+{
+    uint8_t row[88];
+    int direction = (frames & 1U) ? -1 : 1;
+    for (int y = 11; y <= 43; ++y) {
+        int shift = y >= 13 && y <= 14 ? 3 * direction :
+                    y >= 24 && y <= 26 ? -4 * direction :
+                    y >= 38 && y <= 39 ? 2 * direction : 0;
+        if (!shift) continue;
+        for (int x = 20; x <= 107; ++x) row[x - 20] = (uint8_t)oled_get(fb, x, y);
+        for (int x = 20; x <= 107; ++x) {
+            int source = x - shift;
+            oled_set_px(fb, x, y, source >= 20 && source <= 107 ? row[source - 20] : 0);
+        }
+    }
 }
 
 void cassette_render(struct cassette *eng)
@@ -187,10 +225,8 @@ void cassette_render(struct cassette *eng)
     oled_line(oled_fb, 41, 19, 86, 19);
     oled_line(oled_fb, 41, 37, 86, 37);
 
-    /* 5. Center tape window with a fixed, level top and bottom. */
-    oled_fill_rect(oled_fb, 57, 22, 13, 13, 1);
-    oled_fill_rect(oled_fb, 66, 23, 4, 11, 0);
-    oled_fill_rect(oled_fb, 73, 22, 1, 13, 1);
+    /* 5. Tape packs expand into the narrow window between the reels. */
+    draw_tape_packs(oled_fb, eng->progress_permille);
 
     /* 6. Left & Right Toothed Pixel Reels */
     draw_retro_pixel_reel(oled_fb, 43, 28, phase);
@@ -219,6 +255,10 @@ void cassette_render(struct cassette *eng)
     uint8_t dash = (phase >> 2) & 0x03;
     for (int x = 49; x <= 78; x++) {
         if (((x - dash) & 0x03) != 0) oled_px(oled_fb, x, 55);
+    }
+    if (eng->glitch_frames) {
+        draw_loop_glitch(oled_fb, eng->glitch_frames);
+        --eng->glitch_frames;
     }
 }
 

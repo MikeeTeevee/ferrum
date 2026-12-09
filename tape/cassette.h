@@ -13,6 +13,7 @@ struct cassette {
     uint8_t freak_u8;             /* 0..255 freak out amount */
     uint16_t progress_permille;   /* 0..1000 position in the loop */
     uint16_t anim_angle_q8;
+    uint8_t glitch_frames;
     uint8_t fb[CASSETTE_BYTES];
 };
 

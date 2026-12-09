@@ -49,9 +49,11 @@ enum {
 
 enum tape_motion { TAPE_STOP, TAPE_PLAY, TAPE_FF, TAPE_REW };
 
-/* Zero identifies the original three-control voice in version 3 cassettes. */
+/* Versions 0 and 1 retain the sounds of older cassettes. */
 struct tape_synth_extra {
     uint8_t version, flux, detune, attack, release, lag, resonance, gap, feedback;
+    int8_t flux_env, filter_env;
+    uint8_t flux_decay, filter_decay, core_balance;
 };
 /* Mono PCM provider, called from the audio context: never block. Copy `count`
  * frames starting at `start` (always inside 0..frames-1) to `out`. */
@@ -70,8 +72,15 @@ struct tape_hit {
     uint32_t duration;
     struct tape_synth_extra synth;
 };
+struct tape_synth_fade {
+    struct tape_synth_extra patch;
+    uint8_t ratio, drive, tone;
+    uint8_t left;   /* blocks left while this patch fades in */
+};
 struct tape_synth_voice {
     uint32_t age;
+    uint32_t flux_env_start, filter_env_start;
+    uint32_t prev_flux_env_start[2], prev_filter_env_start[2];
     uint64_t phase_age_q16;
     uint8_t active, releasing, note, ratio, drive, tone;
     uint8_t recording;
@@ -123,6 +132,8 @@ struct tape {
     volatile uint8_t synth_ratio, synth_drive, synth_tone;
     volatile uint8_t synth_flux, synth_detune, synth_attack, synth_release;
     volatile uint8_t synth_lag, synth_resonance, synth_gap, synth_feedback;
+    volatile int8_t synth_flux_env, synth_filter_env;
+    volatile uint8_t synth_flux_decay, synth_filter_decay, synth_core_balance;
     volatile uint8_t synth_capstan_drag;
     volatile uint8_t synth_reverb, synth_shimmer;   /* send level, ~6 Hz vibrato depth */
     volatile uint32_t slot_generation;
@@ -135,6 +146,7 @@ struct tape {
     volatile int32_t speed_q16;
     volatile uint16_t nhits;
     volatile uint32_t blocks;
+    volatile uint32_t loop_wraps;
 
     struct tape_pad pad[TAPE_PADS];
     struct tape_hit hit[TAPE_MAX_HITS];
@@ -142,9 +154,14 @@ struct tape {
     struct tape_voice voice[TAPE_LIVE_VOICES];
     struct tape_synth_voice synth_voice[TAPE_SYNTH_NOTES];
     struct tape_synth_voice synth_tail[TAPE_SYNTH_TAILS];
+    struct tape_synth_extra synth_live_patch;
+    uint8_t synth_live_ratio, synth_live_drive, synth_live_tone;
+    struct tape_synth_fade synth_fade[2];      /* earlier patches still fading out after edits */
+    uint8_t synth_fade_count, synth_live_left;
+    uint8_t synth_prev_reverb, synth_prev_shimmer;
     uint8_t synth_tail_next;
-    struct tape_synth_wave synth_wave[TAPE_SYNTH_WAVES];
-    uint8_t synth_wave_next;
+    struct tape_synth_wave synth_wave[3][TAPE_SYNTH_WAVES];
+    uint8_t synth_wave_next[3];
     uint32_t synth_prev_keys;
     uint64_t synth_capstan_speed_q32;
     uint16_t frac;

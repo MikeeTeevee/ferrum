@@ -8,8 +8,7 @@
   h1 { font-size:15px; margin:0 0 10px; color:#baef61; }
   #wrap { display:flex; gap:20px; flex-wrap:wrap; align-items:flex-start; }
   canvas { width:480px; height:480px; image-rendering:pixelated; border:3px solid #743080; border-radius:6px; background:#000; }
-  #start { position:fixed; inset:0; background:#000c; display:flex; align-items:center; justify-content:center;
-           font-size:22px; color:#baef61; cursor:pointer; z-index:9; }
+  #start { color:#baef61; margin:0 0 10px; }
   .panel { min-width:360px; max-width:520px; }
   .row { display:flex; flex-wrap:wrap; gap:4px; margin:6px 0; }
   button { background:#2a2a38; color:#ddd; border:1px solid #444; border-radius:4px; padding:5px 8px; font:inherit; cursor:pointer; user-select:none; }
@@ -24,7 +23,7 @@
 </style>
 </head>
 <body>
-<div id="start">Click to start audio</div>
+<button id="start" type="button" disabled>Click to start audio</button>
 <h1>FM1 Tape Loop: simulator (same engine, UI and cassette code as the firmware)</h1>
 <p>Ten cassettes store loop length, dubbed pad hits and synth notes, and per-pad settings; simulator slots persist in this browser.</p>
 <div id="wrap">
@@ -78,11 +77,11 @@ function restoreSavedSlots() {
   let saved;
   try { saved = JSON.parse(serialized); }
   catch (error) { console.error('Saved cassettes are not valid JSON:', error); return; }
-  if ((saved.version !== 1 && saved.version !== 2 && saved.version !== 3 && saved.version !== 4) || !Array.isArray(saved.slots) || saved.slots.length !== ex.sim_slot_count()) {
+  if ((saved.version !== 1 && saved.version !== 2 && saved.version !== 3 && saved.version !== 4 && saved.version !== 5) || !Array.isArray(saved.slots) || saved.slots.length !== ex.sim_slot_count()) {
     console.error('Saved cassettes have an unsupported format.');
     return;
   }
-  const format = saved.version - 1, head = format ? 10 : 2, stride = format === 3 ? 7 : format === 2 ? 4 : 2;
+  const format = saved.version - 1, head = format ? 10 : 2, stride = format === 4 ? 9 : format === 3 ? 7 : format === 2 ? 4 : 2;
   const ptr = ex.sim_slot_io_ptr();
   for (let i = 0; i < saved.slots.length; i++) {
     const words = saved.slots[i];
@@ -105,9 +104,9 @@ function persistSavedSlots() {
     for (let i = 0; i < ex.sim_slot_count(); i++) {
       const ptr = ex.sim_slot_export(i), head = new Uint32Array(mem.buffer, ptr, 2);
       if (head[1] > 256) throw new Error(`Cassette ${i + 1} has too many hits.`);
-      slots.push(Array.from(new Uint32Array(mem.buffer, ptr, 10 + 7 * head[1])));
+      slots.push(Array.from(new Uint32Array(mem.buffer, ptr, 10 + 9 * head[1])));
     }
-    localStorage.setItem(SLOT_STORAGE_KEY, JSON.stringify({ version: 4, slots }));
+    localStorage.setItem(SLOT_STORAGE_KEY, JSON.stringify({ version: 5, slots }));
     storedSlotGeneration = generation;
   } catch (error) {
     console.error('Could not persist saved cassettes in browser storage:', error);
@@ -152,6 +151,7 @@ async function boot() {
     for (let k = 0; k < s.length; k++) dst[k] = Math.max(-1, Math.min(1, s[k] * 0.8)) * 32767;
     ex.sim_pad_commit(p, s.length);
   }
+  document.getElementById('start').disabled = false;
   requestAnimationFrame(loop);
 }
 
@@ -171,7 +171,9 @@ function startAudio() {
   node.connect(actx.destination);
   actx.resume();
 }
-document.getElementById('start').onclick = (e) => { startAudio(); e.currentTarget.remove(); };
+addEventListener('pointerdown', () => {
+  if (ex && !actx) { startAudio(); document.getElementById('start')?.remove(); }
+});
 
 /* ---- LCD ---- */
 const cv = document.getElementById('lcd'), cx = cv.getContext('2d');
@@ -245,7 +247,12 @@ function kbDown(e, down) {
   }
   if (hit) e.preventDefault();
 }
-addEventListener('keydown', (e) => { if (!actx) { startAudio(); document.getElementById('start')?.remove(); } kbDown(e, true); });
+addEventListener('keydown', (e) => {
+  if (!ex) return;
+  if (!actx) { startAudio(); document.getElementById('start')?.remove(); }
+  if (!e.repeat && ex.sim_skip_splash()) { e.preventDefault(); return; }
+  kbDown(e, true);
+});
 addEventListener('keyup', (e) => kbDown(e, false));
 addEventListener('blur', () => { kbKeys = kbBtn = 0; });
 

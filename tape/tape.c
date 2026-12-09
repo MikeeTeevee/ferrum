@@ -63,6 +63,8 @@ void tape_init(struct tape *t)
     t->synth_flux = 71; t->synth_detune = 51; t->synth_attack = 26;
     t->synth_release = 52; t->synth_lag = 123; t->synth_resonance = 56;
     t->synth_gap = 58; t->synth_feedback = 89;
+    t->synth_flux_decay = t->synth_filter_decay = 63;
+    t->synth_core_balance = 128;
     t->synth_capstan_speed_q32 = UINT64_C(1) << 32;
     for (unsigned i = 0; i < TAPE_PADS; ++i) {
         t->pad[i].level = 200;
@@ -71,6 +73,7 @@ void tape_init(struct tape *t)
     }
     t->wow = 40; t->flutter = 40; t->wobble = 20; t->hiss = 20; t->decay = 255;
     t->synth_reverb = 90; t->synth_shimmer = 60;
+    t->synth_prev_reverb = t->synth_reverb; t->synth_prev_shimmer = t->synth_shimmer;
     t->delay_ms = 300; t->delay_feedback = 100; t->reverb_size = 150;
     t->delay_tap_q8 = (int32_t)t->delay_ms * 11290;
 }
@@ -174,7 +177,9 @@ int tape_slot_import(struct tape *t, unsigned slot, unsigned seconds,
              ((int8_t)hits[i].note < 12 * TAPE_SYNTH_OCT_MIN ||
               (int8_t)hits[i].note > TAPE_SYNTH_NOTES - 1 + 12 * TAPE_SYNTH_OCT_MAX ||
               hits[i].ratio > 4 ||
-              hits[i].synth.version > 1 ||
+              hits[i].synth.version > 2 ||
+              (hits[i].synth.version == 2 &&
+               (hits[i].synth.flux_env == -128 || hits[i].synth.filter_env == -128)) ||
               !hits[i].duration || hits[i].duration > length))) return -1;
     saved->valid = 0;
     for (unsigned i = 0; i < count; ++i) {
@@ -311,12 +316,12 @@ static const int16_t *synth_wave(struct tape *t, uint32_t inc, unsigned ratio, u
 {
     static const uint8_t ratios[5] = { 1, 2, 3, 4, 6 };
     for (unsigned i = 0; i < TAPE_SYNTH_WAVES; ++i) {
-        const struct tape_synth_wave *w = &t->synth_wave[i];
+        const struct tape_synth_wave *w = &t->synth_wave[0][i];
         if (w->valid && !w->version && w->increment == inc && w->ratio == ratio && w->drive == drive && w->tone == tone)
             return w->samples;
     }
-    struct tape_synth_wave *w = &t->synth_wave[t->synth_wave_next];
-    t->synth_wave_next = (uint8_t)((t->synth_wave_next + 1U) % TAPE_SYNTH_WAVES);
+    struct tape_synth_wave *w = &t->synth_wave[0][t->synth_wave_next[0]];
+    t->synth_wave_next[0] = (uint8_t)((t->synth_wave_next[0] + 1U) % TAPE_SYNTH_WAVES);
     w->version = 0; w->increment = inc; w->ratio = (uint8_t)ratio; w->drive = (uint8_t)drive; w->tone = (uint8_t)tone;
     uint32_t cutoff = 200U + tone * 9800U / 255U;
     uint64_t phase64 = ((uint64_t)cutoff << 48) / ((uint64_t)inc * TAPE_RATE * 256U);
@@ -373,33 +378,59 @@ static uint32_t synth_release_frames(const struct tape_synth_extra *p)
     return p->version ? synth_release_ms(p) * TAPE_RATE / 1000U * 5U : TAPE_RATE * 120U / 1000U;
 }
 
+static struct tape_synth_extra synth_current_patch(const struct tape *t)
+{
+    return (struct tape_synth_extra){
+        .version = 2, .flux = t->synth_flux, .detune = t->synth_detune,
+        .attack = t->synth_attack, .release = t->synth_release, .lag = t->synth_lag,
+        .resonance = t->synth_resonance, .gap = t->synth_gap, .feedback = t->synth_feedback,
+        .flux_env = t->synth_flux_env, .filter_env = t->synth_filter_env,
+        .flux_decay = t->synth_flux_decay, .filter_decay = t->synth_filter_decay,
+        .core_balance = t->synth_core_balance
+    };
+}
+
+static int synth_patch_changed(const struct tape_synth_extra *a, const struct tape_synth_extra *b)
+{
+    return a->flux != b->flux || a->detune != b->detune ||
+           a->attack != b->attack || a->release != b->release ||
+           a->lag != b->lag || a->resonance != b->resonance ||
+           a->gap != b->gap || a->feedback != b->feedback ||
+           a->flux_env != b->flux_env || a->filter_env != b->filter_env ||
+           a->flux_decay != b->flux_decay || a->filter_decay != b->filter_decay ||
+           a->core_balance != b->core_balance;
+}
+
 /* A periodic, per-core approximation: stored notes remain random-accessible. */
 static const struct tape_synth_wave *synth_magnetic_wave(struct tape *t, uint32_t inc,
-        unsigned ratio, unsigned drive, unsigned tone, const struct tape_synth_extra *p)
+        unsigned ratio, unsigned drive, unsigned tone, const struct tape_synth_extra *p,
+        unsigned bank, unsigned flux, const struct tape_synth_wave *avoid)
 {
     static const uint8_t ratios[5] = { 1, 2, 3, 4, 6 };
     for (unsigned i = 0; i < TAPE_SYNTH_WAVES; ++i) {
-        const struct tape_synth_wave *w = &t->synth_wave[i];
+        const struct tape_synth_wave *w = &t->synth_wave[bank][i];
         if (w->valid && w->version == 1 && w->increment == inc && w->ratio == ratio &&
-            w->drive == drive && w->tone == tone && w->flux == p->flux &&
+            w->drive == drive && w->tone == tone && w->flux == flux &&
             w->lag == p->lag && w->resonance == p->resonance) return w;
     }
-    struct tape_synth_wave *w = &t->synth_wave[t->synth_wave_next];
-    t->synth_wave_next = (uint8_t)((t->synth_wave_next + 1U) % TAPE_SYNTH_WAVES);
+    if (&t->synth_wave[bank][t->synth_wave_next[bank]] == avoid)
+        t->synth_wave_next[bank] = (uint8_t)((t->synth_wave_next[bank] + 1U) % TAPE_SYNTH_WAVES);
+    struct tape_synth_wave *w = &t->synth_wave[bank][t->synth_wave_next[bank]];
+    t->synth_wave_next[bank] = (uint8_t)((t->synth_wave_next[bank] + 1U) % TAPE_SYNTH_WAVES);
     w->valid = 0; w->version = 1; w->increment = inc; w->ratio = (uint8_t)ratio;
     w->drive = (uint8_t)drive; w->tone = (uint8_t)tone;
-    w->flux = p->flux; w->lag = p->lag; w->resonance = p->resonance;
+    w->flux = (uint8_t)flux; w->lag = p->lag; w->resonance = p->resonance;
     uint32_t cutoff = 160U + tone * 7340U / 255U;
     uint64_t phase64 = ((uint64_t)cutoff << 48) / ((uint64_t)inc * TAPE_RATE * 256U);
     uint16_t omega = (uint16_t)(phase64 > 32767U ? 32767U : phase64);
     int32_t cosw = synth_sine((uint16_t)(omega + 16384U));
-    int32_t alpha = synth_sine(omega) * (int32_t)(320 - p->resonance) / 640;
+    int32_t alpha = synth_sine(omega) * (320 - (int32_t)p->resonance * 115 / 100) / 640;
     int32_t a0 = 32768 + alpha, b0 = (32768 - cosw) / 2, b1 = 32768 - cosw;
     int32_t a1 = -2 * cosw, a2 = 32768 - alpha;
     /* Approximate the reference's flux^2.5 curve in fixed point. */
     unsigned root = 0;
-    while ((root + 1U) * (root + 1U) <= (unsigned)p->flux * 255U) ++root;
-    int32_t depth = (int32_t)((uint64_t)p->flux * p->flux * root * 54233U / (255U * 255U * 255U));
+    while ((root + 1U) * (root + 1U) <= flux * 255U) ++root;
+    int32_t depth = (int32_t)((uint64_t)flux * flux * root * 54233U / (255U * 255U * 255U));
     int32_t keyscale = exp2_q16(-(int32_t)((int64_t)(inc > 12739519U ? inc - 12739519U : 0) * 10000 / inc));
     depth = (int32_t)((int64_t)depth * keyscale / 65536);
     for (unsigned core = 0; core < 2; ++core) {
@@ -433,14 +464,73 @@ static int32_t synth_table_sample(const int16_t *wave, uint32_t inc, uint64_t ag
     return wave[index] + (int32_t)(((int64_t)(wave[(index + 1U) % TAPE_SYNTH_WAVE_SIZE] -
                                                wave[index]) * frac) >> 16);
 }
-static int32_t synth_magnetic_dry(const struct tape_synth_wave *w, uint32_t inc,
-                                  int64_t age_q16, int64_t phase_age_q16,
-                                  uint32_t duration, const struct tape_synth_extra *p)
+struct synth_render_params {
+    uint32_t inc, inc_b, attack, release;
+    uint32_t flux_decay, filter_decay;
+    uint32_t flux_slope, filter_slope;
+    uint32_t flux_env_start, filter_env_start;
+    int64_t gap;
+    int32_t feedback, balance;
+    const struct tape_synth_wave *wave, *flux_wave, *filter_wave;
+};
+static unsigned synth_env_target(unsigned base, int amount)
+{
+    int value = (int)base + amount * 255 / 127;
+    return (unsigned)(value < 0 ? 0 : value > 255 ? 255 : value);
+}
+static uint32_t synth_decay_frames(uint8_t decay)
+{
+    return (25U + decay * 3975U / 255U) * TAPE_RATE / 1000U;
+}
+static struct synth_render_params synth_render_params(struct tape *t, uint32_t inc,
+        unsigned ratio, unsigned drive, unsigned tone, const struct tape_synth_extra *p,
+        const struct synth_render_params *protect)
+{
+    int32_t detune = exp2_q16((int32_t)p->detune * 25 * 65536 / (255 * 1200));
+    struct synth_render_params r = {
+        .inc = inc, .inc_b = (uint32_t)((uint64_t)inc * detune / 65536),
+        .attack = synth_attack_ms(p) * TAPE_RATE / 1000U,
+        .release = synth_release_ms(p) * TAPE_RATE / 1000U,
+        .gap = (int64_t)(5U + p->gap * 235U / 255U) * TAPE_RATE * 65536 / 1000,
+        .feedback = p->feedback * 160 / 255,
+        .balance = p->version >= 2 ? p->core_balance : 128,
+        .wave = synth_magnetic_wave(t, inc, ratio, drive, tone, p, 0, p->flux,
+                                    protect ? protect->wave : NULL)
+    };
+    if (p->version >= 2 && p->flux_env) {
+        unsigned target = synth_env_target(p->flux, p->flux_env);
+        if (target != p->flux) {
+            r.flux_decay = synth_decay_frames(p->flux_decay);
+            r.flux_slope = (uint32_t)((UINT64_C(1) << 32) / r.flux_decay);
+            r.flux_wave = synth_magnetic_wave(t, inc, ratio, drive, tone, p, 1, target,
+                                              protect ? protect->flux_wave : NULL);
+        }
+    }
+    if (p->version >= 2 && p->filter_env) {
+        unsigned target = synth_env_target(tone, p->filter_env);
+        if (target != tone) {
+            r.filter_decay = synth_decay_frames(p->filter_decay);
+            r.filter_slope = (uint32_t)((UINT64_C(1) << 32) / r.filter_decay);
+            r.filter_wave = synth_magnetic_wave(t, inc, ratio, drive, target, p, 2, p->flux,
+                                                protect ? protect->filter_wave : NULL);
+        }
+    }
+    return r;
+}
+static int32_t synth_core_sample(const struct tape_synth_wave *w,
+                                 const struct synth_render_params *p, uint64_t phase)
+{
+    int32_t a = synth_table_sample(w->samples, p->inc, phase);
+    int32_t b = synth_table_sample(w->core_b, p->inc_b, phase);
+    if (p->balance == 128) return a + b;
+    return a * (255 - p->balance) / 127 + b * p->balance / 128;
+}
+static int32_t synth_magnetic_dry(int64_t age_q16, int64_t phase_age_q16,
+                                  uint32_t duration, const struct synth_render_params *p)
 {
     if (age_q16 < 0) return 0;
     uint64_t age = (uint64_t)age_q16 >> 16;
-    uint32_t attack = synth_attack_ms(p) * TAPE_RATE / 1000U;
-    uint32_t release = synth_release_ms(p) * TAPE_RATE / 1000U;
+    uint32_t attack = p->attack, release = p->release;
     if (age >= (uint64_t)duration + release * 5U) return 0;
     uint32_t rise_age = age < duration ? (uint32_t)age : duration;
     int32_t exponent = rise_age >= attack * 12U ? 16 * 65536 :
@@ -450,22 +540,31 @@ static int32_t synth_magnetic_dry(const struct tape_synth_wave *w, uint32_t inc,
         exponent = (int32_t)((age - duration) * 94548U / release);
         env = (int32_t)((int64_t)env * exp2_q16(-exponent) / 65536);
     }
-    int32_t detune = exp2_q16((int32_t)p->detune * 25 * 65536 / (255 * 1200));
-    uint32_t inc_b = (uint32_t)((uint64_t)inc * detune / 65536);
-    int32_t signal = synth_table_sample(w->samples, inc, (uint64_t)phase_age_q16) +
-                     synth_table_sample(w->core_b, inc_b, (uint64_t)phase_age_q16);
+    uint64_t phase = (uint64_t)phase_age_q16;
+    int32_t base = synth_core_sample(p->wave, p, phase), signal = base;
+    uint64_t flux_age = age > p->flux_env_start ? age - p->flux_env_start : 0;
+    uint64_t filter_age = age > p->filter_env_start ? age - p->filter_env_start : 0;
+    if (p->flux_wave && flux_age < p->flux_decay) {
+        uint32_t weight = 65536U - (uint32_t)((flux_age * p->flux_slope) >> 16);
+        signal += (int32_t)((int64_t)(synth_core_sample(p->flux_wave, p, phase) - base) * weight / 65536);
+    }
+    if (p->filter_wave && filter_age < p->filter_decay) {
+        uint32_t weight = 65536U - (uint32_t)((filter_age * p->filter_slope) >> 16);
+        signal += (int32_t)((int64_t)(synth_core_sample(p->filter_wave, p, phase) - base) * weight / 65536);
+    }
     return (int32_t)((int64_t)signal * env / 65536);
 }
-static int32_t synth_magnetic_sample(const struct tape_synth_wave *w, uint32_t inc,
+static int32_t synth_magnetic_sample(const struct synth_render_params *p,
                                      int64_t age_q16, int64_t phase_age_q16,
-                                     uint32_t duration, const struct tape_synth_extra *p)
+                                     uint32_t duration)
 {
-    int64_t gap = (int64_t)(5U + p->gap * 235U / 255U) * TAPE_RATE * 65536 / 1000;
-    int32_t fb = p->feedback * 160 / 255;
-    int32_t dry = synth_magnetic_dry(w, inc, age_q16, phase_age_q16, duration, p);
+    int64_t gap = p->gap;
+    int32_t fb = p->feedback;
+    int32_t dry = synth_magnetic_dry(age_q16, phase_age_q16, duration, p);
     if (fb) {
-        dry += synth_magnetic_dry(w, inc, age_q16 - gap, phase_age_q16 - gap, duration, p) * fb / 256;
-        dry += synth_magnetic_dry(w, inc, age_q16 - gap * 2, phase_age_q16 - gap * 2, duration, p) * fb * fb / 65536;
+        dry += synth_magnetic_dry(age_q16 - gap, phase_age_q16 - gap, duration, p) * fb / 256;
+        dry += (int32_t)((int64_t)synth_magnetic_dry(age_q16 - gap * 2, phase_age_q16 - gap * 2,
+                                                     duration, p) * fb * fb / 65536);
     }
     return sat16(dry);
 }
@@ -475,6 +574,14 @@ static int64_t shimmer_offset(unsigned lfo_phase, unsigned depth)
 {
     int32_t c = sin_q15((uint16_t)(lfo_phase + 16384U));
     return -((int64_t)c * (int64_t)depth * 34 * 65536) / (255 * 32768);
+}
+static void synth_shimmer_block(int32_t *offset, unsigned phase, unsigned from, unsigned to)
+{
+    for (unsigned j = 0; j < B; ++j) {
+        unsigned ph = phase + j * 1141U / B;
+        int64_t a = shimmer_offset(ph, from), b = shimmer_offset(ph, to);
+        offset[j] = (int32_t)(a + (b - a) * j / (B - 1));
+    }
 }
 
 /* One frame of the synth hall: 220 Hz low cut, 50 ms pre-delay, comb damping near 9.5 kHz,
@@ -672,9 +779,7 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
             if (oct > TAPE_SYNTH_OCT_MAX) oct = TAPE_SYNTH_OCT_MAX;
             v->active = 1; v->note = (uint8_t)(int8_t)((int)key + 12 * oct);
             v->ratio = t->synth_ratio; v->drive = t->synth_drive; v->tone = t->synth_tone;
-            v->synth = (struct tape_synth_extra){ 1, t->synth_flux, t->synth_detune,
-                t->synth_attack, t->synth_release, t->synth_lag, t->synth_resonance,
-                t->synth_gap, t->synth_feedback };
+            v->synth = synth_current_patch(t);
             v->recording = t->rec && !t->grain_enabled && t->speed_q16 > 16384;
             v->record_pos = t->pos;
             if (v->recording) tape_cache_invalidate(t);
@@ -836,6 +941,8 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
     /* Dubbed hits at the playhead. */
     unsigned active = 0;
     unsigned shim_depth = t->synth_shimmer;
+    int32_t shimmer[B];
+    int shimmer_ready = 0;
     int use_cache = t->cache && t->cache_valid && t->cache_frames >= (uint32_t)len;
     for (unsigned i = 0; !use_cache && i < n && active < TAPE_MAX_ACTIVE; ++i) {
         const struct tape_hit *h = &t->hit[i];
@@ -853,11 +960,14 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
                 if (!intersects) continue;
                 uint32_t inc = synth_increment(h->note);
                 if (h->synth.version) {
-                    const struct tape_synth_wave *wave = synth_magnetic_wave(t, inc, h->ratio, h->drive, h->tone, &h->synth);
+                    struct synth_render_params params = synth_render_params(t, inc, h->ratio, h->drive, h->tone, &h->synth, NULL);
+                    if (!shimmer_ready) {
+                        synth_shimmer_block(shimmer, (unsigned)t->lfo_shimmer, t->synth_prev_shimmer, shim_depth);
+                        shimmer_ready = 1;
+                    }
                     for (unsigned j = 0; j < B; ++j) {
                         int64_t age = ((int64_t)pos0 - hp) * 65536 + tp[j];
-                        int64_t vib = shimmer_offset((unsigned)t->lfo_shimmer + j * 1141U / B, shim_depth);
-                        int32_t s = synth_magnetic_sample(wave, inc, age, age + vib, h->duration, &h->synth);
+                        int32_t s = synth_magnetic_sample(&params, age, age + shimmer[j], h->duration);
                         tdry[j] += s;
                         sbus[j] += s;
                     }
@@ -910,18 +1020,88 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
     t->synth_capstan_speed_q32 = speed;
 
     int synth_sounding = 0;
+    struct tape_synth_extra live_patch = synth_current_patch(t);
+    int flux_edited = live_patch.flux_env != t->synth_live_patch.flux_env ||
+                      live_patch.flux_decay != t->synth_live_patch.flux_decay;
+    int filter_edited = live_patch.filter_env != t->synth_live_patch.filter_env ||
+                        live_patch.filter_decay != t->synth_live_patch.filter_decay;
+    unsigned live_ratio = t->synth_ratio, live_drive = t->synth_drive, live_tone = t->synth_tone;
+    int patch_changed = synth_patch_changed(&live_patch, &t->synth_live_patch) ||
+                        live_ratio != t->synth_live_ratio || live_drive != t->synth_live_drive ||
+                        live_tone != t->synth_live_tone;
+    /* An edit crossfades from the previous patch over several blocks to avoid clicks. */
+    const unsigned fade_blocks = 8;
+    int drop_oldest = 0;
+    if (patch_changed) {
+        /* Edits during a fade stack: up to two earlier patches stay in the mix. */
+        if (t->synth_fade_count == 2) {
+            t->synth_fade[0] = t->synth_fade[1];
+            t->synth_fade_count = 1;
+            drop_oldest = 1;
+        }
+        struct tape_synth_fade *f = &t->synth_fade[t->synth_fade_count++];
+        f->patch = t->synth_live_patch;
+        f->ratio = t->synth_live_ratio; f->drive = t->synth_live_drive; f->tone = t->synth_live_tone;
+        f->left = t->synth_live_left;
+        t->synth_live_left = (uint8_t)fade_blocks;
+    }
+    unsigned fade_count = t->synth_fade_count;
     for (unsigned key = 0; key < TAPE_SYNTH_NOTES + TAPE_SYNTH_TAILS; ++key) {
         struct tape_synth_voice *v = key < TAPE_SYNTH_NOTES ? &t->synth_voice[key] :
                                      &t->synth_tail[key - TAPE_SYNTH_NOTES];
         if (!v->active) continue;
         synth_sounding = 1;
+        if (drop_oldest) {
+            v->prev_flux_env_start[0] = v->prev_flux_env_start[1];
+            v->prev_filter_env_start[0] = v->prev_filter_env_start[1];
+        }
+        if (patch_changed) {
+            v->prev_flux_env_start[fade_count - 1] = v->flux_env_start;
+            v->prev_filter_env_start[fade_count - 1] = v->filter_env_start;
+        }
+        if (flux_edited) v->flux_env_start = v->age;
+        if (filter_edited) v->filter_env_start = v->age;
+        if (!v->age) {
+            for (unsigned k = 0; k < 2; ++k) {
+                v->prev_flux_env_start[k] = v->flux_env_start;
+                v->prev_filter_env_start[k] = v->filter_env_start;
+            }
+        }
         uint32_t inc = synth_increment(v->note);
-        const struct tape_synth_wave *wave = synth_magnetic_wave(t, inc, v->ratio, v->drive, v->tone, &v->synth);
+        struct synth_render_params params = synth_render_params(t, inc, live_ratio, live_drive, live_tone, &live_patch, NULL);
+        params.flux_env_start = v->flux_env_start;
+        params.filter_env_start = v->filter_env_start;
+        struct synth_render_params old_params[2];
+        unsigned crossfade = v->age ? fade_count : 0;
+        for (unsigned k = 0; k < crossfade; ++k) {
+            const struct tape_synth_fade *f = &t->synth_fade[k];
+            old_params[k] = synth_render_params(t, inc, f->ratio, f->drive, f->tone, &f->patch,
+                                                k ? &old_params[k - 1] : &params);
+            old_params[k].flux_env_start = v->prev_flux_env_start[k];
+            old_params[k].filter_env_start = v->prev_filter_env_start[k];
+        }
+        if (!shimmer_ready) {
+            synth_shimmer_block(shimmer, (unsigned)t->lfo_shimmer, t->synth_prev_shimmer, shim_depth);
+            shimmer_ready = 1;
+        }
         for (unsigned j = 0; j < B; ++j) {
-            int64_t vib = shimmer_offset((unsigned)t->lfo_shimmer + j * 1141U / B, shim_depth);
-            ldry[j] += synth_magnetic_sample(wave, inc, ((int64_t)v->age + j) << 16,
-                                    (int64_t)v->phase_age_q16 + vib,
-                                    v->releasing ? v->release_age : UINT32_MAX - TAPE_RATE, &v->synth);
+            int64_t age = ((int64_t)v->age + j) << 16;
+            int64_t phase = (int64_t)v->phase_age_q16 + shimmer[j];
+            uint32_t duration = v->releasing ? v->release_age : UINT32_MAX - TAPE_RATE;
+            int32_t sample = synth_magnetic_sample(&params, age, phase, duration);
+            if (crossfade) {
+                /* Fold oldest to newest; each source fades in over fade_blocks. */
+                int32_t mixed = synth_magnetic_sample(&old_params[0], age, phase, duration);
+                for (unsigned k = 1; k <= crossfade; ++k) {
+                    int32_t next = k == crossfade ? sample :
+                        synth_magnetic_sample(&old_params[k], age, phase, duration);
+                    unsigned left = k == crossfade ? t->synth_live_left : t->synth_fade[k].left;
+                    int32_t weight = (int32_t)(((fade_blocks - left) * B + j) * 65536U / (fade_blocks * B));
+                    mixed += (int32_t)((int64_t)(next - mixed) * weight / 65536);
+                }
+                sample = mixed;
+            }
+            ldry[j] += sample;
             v->phase_age_q16 += capstan_speed[j];
         }
         v->age += B;
@@ -932,9 +1112,28 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
         }
         for (unsigned j = 0; j < B; ++j)
             ldry[j] = (int32_t)((int64_t)ldry[j] * capstan_speed[j] / 65536);
-        if (v->releasing && v->age >= v->release_age + synth_release_frames(&v->synth) +
-            (5U + v->synth.gap * 235U / 255U) * TAPE_RATE / 500U) v->active = 0;
+        if (v->releasing && v->age >= v->release_age + synth_release_frames(&live_patch) +
+            (5U + live_patch.gap * 235U / 255U) * TAPE_RATE / 500U) v->active = 0;
     }
+    for (unsigned k = 1; k < fade_count; ++k)
+        if (t->synth_fade[k].left) --t->synth_fade[k].left;
+    if (t->synth_live_left) --t->synth_live_left;
+    /* Retire the oldest patch once its successor has fully faded in. */
+    while (fade_count && (fade_count > 1 ? t->synth_fade[1].left : t->synth_live_left) == 0) {
+        t->synth_fade[0] = t->synth_fade[1];
+        t->synth_fade_count = (uint8_t)--fade_count;
+        for (unsigned key = 0; key < TAPE_SYNTH_NOTES + TAPE_SYNTH_TAILS; ++key) {
+            struct tape_synth_voice *v = key < TAPE_SYNTH_NOTES ? &t->synth_voice[key] :
+                                         &t->synth_tail[key - TAPE_SYNTH_NOTES];
+            v->prev_flux_env_start[0] = v->prev_flux_env_start[1];
+            v->prev_filter_env_start[0] = v->prev_filter_env_start[1];
+        }
+    }
+    t->synth_live_patch = live_patch;
+    t->synth_live_ratio = (uint8_t)live_ratio;
+    t->synth_live_drive = (uint8_t)live_drive;
+    t->synth_live_tone = (uint8_t)live_tone;
+    t->synth_prev_shimmer = (uint8_t)shim_depth;
 
     /* ldry holds only live synth voices here; they feed the synth reverb. */
     for (unsigned j = 0; j < B; ++j) sbus[j] += ldry[j];
@@ -986,6 +1185,7 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
         t->cache_fill_active = 0;
     }
     int hall_peak = 0;
+    int32_t reverb_from = t->synth_prev_reverb, reverb_to = t->synth_reverb;
     for (unsigned i = 0; i < B; ++i) {
         int32_t cached_left = 0, cached_right = 0;
         int32_t dry_left, dry_right;
@@ -1044,7 +1244,9 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
         }
         int32_t wide = (csum[0] - csum[1] + csum[2] - csum[3]) >> 2;
         int32_t hall_wide;
-        int32_t hall_mid = hall_run(&t->hall, (int32_t)(((int64_t)sbus[i] * t->synth_reverb) >> 14), &hall_wide);
+        int32_t reverb = reverb_from * (B - 1 - (int32_t)i) + reverb_to * (int32_t)i;
+        int32_t hall_input = (int32_t)((((int64_t)sbus[i] * reverb) / (B - 1)) >> 14);
+        int32_t hall_mid = hall_run(&t->hall, hall_input, &hall_wide);
         hall_peak |= hall_mid | hall_wide;
         int32_t mix_left = dry_left + hall_mid + hall_wide + (transport_fx_muted ? 0 : dly + mono + wide);
         int32_t mix_right = dry_right + hall_mid - hall_wide + (transport_fx_muted ? 0 : dly + mono - wide);
@@ -1058,6 +1260,7 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
         }
     }
     t->hall_active = hall_peak != 0;
+    t->synth_prev_reverb = (uint8_t)reverb_to;
     if (capture_cache) cache_record_block(t, len, pos0, tp, out);
 
     /* Advance the head; a loop wrap re-arms freshly dubbed hits. */
@@ -1066,6 +1269,7 @@ FM1_AUDIO_CODE void tape_render(struct tape *t, int32_t *out)
     int wrapped = 0;
     while (np >= len) { np -= len; wrapped = 1; }
     while (np < 0) { np += len; wrapped = 1; }
+    if (!grain && wrapped) ++t->loop_wraps;
     if ((!grain && wrapped) || grain_wrapped)
         for (unsigned i = 0; i < n; ++i)
             t->hit[i].fresh = 0;

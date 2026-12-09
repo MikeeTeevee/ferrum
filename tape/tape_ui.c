@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
 #include "tape_ui.h"
 #include <string.h>
+#include "ferrum_wordmark.h"
 
 enum {
     BACK = 0x0000, TEXT = 0xef5d, DIM = 0x738e, TRACK = 0x2104, FILLED = 0x2965,
+    INACTIVE = 0x3186, CAP_FILL = 0x18c3, LAVENDER = 0xb4d8, KNOB_LIME = 0xb78a,
     ACCENT = 0xbf6c, AMBER = 0xd1fc, RED = 0xf800, GREEN = 0xbf6c, WHITE = 0xffff
 };
 static const uint16_t pad_color[TAPE_PADS] = {
@@ -27,14 +29,17 @@ void tape_ui_init(struct tape_ui *ui, struct tape *tape)
 {
     memset(ui, 0, sizeof *ui);
     ui->tape = tape;
+    ui->loop_wraps_seen = tape->loop_wraps;
     ui->scrub_key = -1;
     ui->shuttle_key = 0xff;
     ui->transport = TAPE_STOP;
     ui->bpm = 120;
+    ui->splash_active = 1;
 }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static void step8(volatile uint8_t *v, int detents) { *v = (uint8_t)clampi(*v + detents * 4, 0, 255); }
+static void step_env(volatile int8_t *v, int detents) { *v = (int8_t)clampi(*v + detents * 4, -127, 127); }
 static void step8_pad(uint8_t *v, int detents) { *v = (uint8_t)clampi(*v + detents * 4, 0, 255); }
 
 static void encoders(struct tape_ui *ui, const struct tape_controls *c)
@@ -92,7 +97,7 @@ static void encoders(struct tape_ui *ui, const struct tape_controls *c)
         ui->slot_sel =  (uint8_t)clampi(ui->slot_sel + c->encoders[0], 0, TAPE_SAVE_SLOTS - 1);
         break;
     case PAGE_SYNTH:
-        ui->synth_bank = (uint8_t)clampi((int)ui->synth_bank + c->encoders[5], 0, 2);
+        ui->synth_bank = (uint8_t)clampi((int)ui->synth_bank + c->encoders[5], 0, 3);
         if (ui->synth_bank == 0) {
             t->synth_ratio = (uint8_t)clampi((int)t->synth_ratio + c->encoders[0], 0, 4);
             step8(&t->synth_flux, c->encoders[1]);
@@ -104,12 +109,18 @@ static void encoders(struct tape_ui *ui, const struct tape_controls *c)
             step8(&t->synth_lag, c->encoders[1]);
             step8(&t->synth_tone, c->encoders[2]);
             step8(&t->synth_resonance, c->encoders[3]);
-        } else {
+        } else if (ui->synth_bank == 2) {
             step8(&t->synth_gap, c->encoders[0]);
             step8(&t->synth_feedback, c->encoders[1]);
             if (c->encoders[2] % 2) t->synth_capstan_drag = !t->synth_capstan_drag;
             step8(&t->synth_reverb, c->encoders[3]);
             step8(&t->synth_shimmer, c->encoders[4]);
+        } else {
+            step_env(&t->synth_flux_env, c->encoders[0]);
+            step8(&t->synth_flux_decay, c->encoders[1]);
+            step_env(&t->synth_filter_env, c->encoders[2]);
+            step8(&t->synth_filter_decay, c->encoders[3]);
+            step8(&t->synth_core_balance, c->encoders[4]);
         }
         break;
     }
@@ -119,6 +130,29 @@ static void encoders(struct tape_ui *ui, const struct tape_controls *c)
 void tape_ui_update(struct tape_ui *ui, const struct tape_controls *c, uint32_t now)
 {
     struct tape *t = ui->tape;
+    ui->now_ms = now;
+    if (ui->splash_active) {
+        if (!ui->splash_clock_started) {
+            ui->splash_started_at = now;
+            ui->splash_clock_started = 1;
+        }
+        if (c->keys || c->buttons) {
+            ui->splash_active = 0;
+            ui->splash_blocked_keys = c->keys;
+            ui->splash_blocked_buttons = c->buttons;
+            return;
+        }
+        if (now - ui->splash_started_at < TAPE_SPLASH_MS) return;
+        ui->splash_active = 0;
+    }
+    struct tape_controls filtered = *c;
+    ui->splash_blocked_keys &= c->keys;
+    ui->splash_blocked_buttons &= c->buttons;
+    filtered.keys &= ~ui->splash_blocked_keys;
+    filtered.buttons &= ~ui->splash_blocked_buttons;
+    c = &filtered;
+    if (ui->synth_value_active && (int32_t)(now - ui->synth_value_until) >= 0)
+        ui->synth_value_active = 0;
     uint32_t pressed = c->buttons & ~ui->prev_buttons;
     uint32_t released = ui->prev_buttons & ~c->buttons;
     uint32_t keys_down = c->keys & ~ui->prev_keys;
@@ -205,6 +239,21 @@ void tape_ui_update(struct tape_ui *ui, const struct tape_controls *c, uint32_t 
         }
     }
     encoders(ui, c);
+    if (ui->page == PAGE_SYNTH) {
+        int changed = 0;
+        unsigned count = ui->synth_bank == 1 ? 4U : 5U;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!c->encoders[i]) continue;
+            ui->synth_value_bank = ui->synth_bank;
+            ui->synth_value_index = (uint8_t)i;
+            ui->synth_value_until = now + 2500U;
+            ui->synth_value_active = 1;
+            changed = 1;
+        }
+        if (!changed && c->encoders[5]) ui->synth_value_active = 0;
+    } else {
+        ui->synth_value_active = 0;
+    }
     t->freak = (uint8_t)(c->knob > 1023 ? 255 : c->knob >> 2);
     ui->prev_keys = c->keys;
     ui->prev_buttons = c->buttons;
@@ -212,10 +261,17 @@ void tape_ui_update(struct tape_ui *ui, const struct tape_controls *c, uint32_t 
 
 void tape_ui_frame(struct tape_ui *ui)
 {
+    if (ui->splash_active) {
+        ++ui->splash_frame;
+        return;
+    }
     const struct tape *t = ui->tape;
     ui->cass.vel_q16 = t->speed_q16;
     ui->cass.freak_u8 = t->freak;
     ui->cass.progress_permille = (uint16_t)tape_progress_permille(t);
+    uint32_t wraps = t->loop_wraps;
+    if (wraps != ui->loop_wraps_seen) ui->cass.glitch_frames = 4;
+    ui->loop_wraps_seen = wraps;
     cassette_render(&ui->cass);
     ui->marker_count = tape_markers(t, ui->marker_pos, ui->marker_pad, TAPE_MAX_HITS);
 }
@@ -262,6 +318,125 @@ static void fill(unsigned x, unsigned y, unsigned w, unsigned h, uint16_t color)
         for (unsigned col = x; col < x1; ++col)
             band.px[(row - band.y0) * TAPE_UI_W + col] = color;
 }
+
+enum { SPLASH_LOGO_W = 200, SPLASH_LOGO_H = 97 };
+static uint8_t splash_logo[(SPLASH_LOGO_W * SPLASH_LOGO_H + 7) / 8];
+static int splash_logo_ready;
+
+static void splash_init_logo(void)
+{
+    if (splash_logo_ready) return;
+    for (int y = 0; y < SPLASH_LOGO_H; ++y) {
+        int sy = (2 * y + 1) * 620 / SPLASH_LOGO_H, dy = sy - 620;
+        int curve = 6 * dy * dy / 10000;
+        for (int x = 0; x < SPLASH_LOGO_W; ++x) {
+            int sx = (2 * x + 1) * 1280 / SPLASH_LOGO_W;
+            int dx1 = sx - 817, dx2 = sx - 1743;
+            int d1 = dx1 * dx1 + dy * dy, d2 = dx2 * dx2 + dy * dy;
+            int left = d1 >= 307 * 307 && d1 <= 618 * 618 && !(sy < 620 && d2 < 926 * 926);
+            int right = d2 >= 307 * 307 && d2 <= 618 * 618 && !(sy > 620 && d1 < 926 * 926);
+            int tabs = sy >= 466 && sy <= 774 &&
+                       ((sx >= 20 + curve && sx <= 220) || (sx >= 2340 && sx <= 2540 - curve));
+            if (left || right || tabs) {
+                unsigned i = (unsigned)(y * SPLASH_LOGO_W + x);
+                splash_logo[i / 8] |= (uint8_t)(1U << (i % 8));
+            }
+        }
+    }
+    splash_logo_ready = 1;
+}
+
+static uint32_t splash_rand(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return *state = x;
+}
+
+static void splash_logo_pass(int ox, int oy, const int8_t *shift, uint16_t color)
+{
+    for (int y = 0; y < SPLASH_LOGO_H; ++y) {
+        int dy = oy + y;
+        if (dy < (int)band.y0 || dy >= (int)(band.y0 + band.rows)) continue;
+        for (int x = 0; x < SPLASH_LOGO_W; ++x) {
+            unsigned i = (unsigned)(y * SPLASH_LOGO_W + x);
+            int dx = ox + x + (shift ? shift[y] : 0);
+            if (dx >= 0 && dx < TAPE_UI_W && (splash_logo[i / 8] & (1U << (i % 8))))
+                band.px[(dy - (int)band.y0) * TAPE_UI_W + dx] = color;
+        }
+    }
+}
+
+static const uint8_t ferrum_glyph_starts[] = { 0, 18, 44, 62, 79, 106, 148 };
+
+static uint16_t splash_blend(uint16_t background, uint16_t foreground, unsigned alpha)
+{
+    unsigned inverse = 15U - alpha;
+    unsigned r = (((foreground >> 11) & 31U) * alpha + ((background >> 11) & 31U) * inverse + 7U) / 15U;
+    unsigned g = (((foreground >> 5) & 63U) * alpha + ((background >> 5) & 63U) * inverse + 7U) / 15U;
+    unsigned b = ((foreground & 31U) * alpha + (background & 31U) * inverse + 7U) / 15U;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static void splash_word_pass(unsigned glyph, int x, int y, uint16_t color)
+{
+    for (int row = 0; row < 40; ++row) {
+        int dy = y + row;
+        if (dy < (int)band.y0 || dy >= (int)(band.y0 + band.rows)) continue;
+        for (int col = 0; col < ferrum_glyph_starts[glyph + 1] - ferrum_glyph_starts[glyph]; ++col) {
+            int dx = x + col;
+            if (dx < 0 || dx >= TAPE_UI_W) continue;
+            unsigned index = (unsigned)row * 148U + ferrum_glyph_starts[glyph] + (unsigned)col;
+            unsigned alpha = (ferrum_wordmark[index / 2U] >> (index % 2U ? 0 : 4)) & 15U;
+            if (alpha) {
+                uint16_t *pixel = &band.px[(dy - (int)band.y0) * TAPE_UI_W + dx];
+                *pixel = alpha == 15 ? color : splash_blend(*pixel, color, alpha);
+            }
+        }
+    }
+}
+
+static void splash_paint(const struct tape_ui *ui)
+{
+    enum { BG = 0x0841, LIME = 0xbfe9, PURPLE = 0xc97f, GHOST = 0x1941 };
+    for (unsigned y = band.y0; y < band.y0 + band.rows; ++y)
+        fill(0, y, TAPE_UI_W, 1, (y & 1U) ? BG : BACK);
+
+    uint32_t frame = ui->splash_frame * 2U, phase = frame % 110U;
+    int glitch = (phase >= 92 && phase <= 99) || phase == 44 || phase == 45;
+    uint32_t rng = 0x1337beefU ^ (frame * 0x9e3779b9U);
+    int8_t shift[SPLASH_LOGO_H] = {0};
+    int hop_x = 0, hop_y = 0, purple_x = 3, purple_y = 1;
+    if (glitch) {
+        hop_x = (int)(splash_rand(&rng) % 9) - 4;
+        hop_y = (int)(splash_rand(&rng) % 5) - 2;
+        purple_x += (int)(splash_rand(&rng) % 9) - 3;
+        purple_y += (int)(splash_rand(&rng) % 5) - 2;
+        for (unsigned s = 0; s < 3; ++s) {
+            unsigned start = splash_rand(&rng) % (SPLASH_LOGO_H - 12);
+            unsigned end = start + 4 + splash_rand(&rng) % 10;
+            int amount = (int)(splash_rand(&rng) % 21) - 10;
+            for (unsigned y = start; y < end && y < SPLASH_LOGO_H; ++y) shift[y] = (int8_t)amount;
+        }
+    }
+    splash_init_logo();
+    splash_logo_pass(17 + hop_x, 36 + hop_y, NULL, GHOST);
+    splash_logo_pass(20 + hop_x + purple_x, 36 + hop_y + purple_y, shift, PURPLE);
+    splash_logo_pass(20 + hop_x, 36 + hop_y, shift, LIME);
+
+    for (unsigned i = 0; i < 6; ++i) {
+        int x = 46 + ferrum_glyph_starts[i], y = 154, px = 3, py = 1;
+        if (glitch && splash_rand(&rng) % 3 == 0) {
+            x += (int)(splash_rand(&rng) % 5) - 2;
+            y += (int)(splash_rand(&rng) % 7) - 3;
+            px += (int)(splash_rand(&rng) % 6) - 2;
+            py += (int)(splash_rand(&rng) % 5) - 2;
+        }
+        splash_word_pass(i, x + px, y + py, PURPLE);
+        splash_word_pass(i, x, y, LIME);
+    }
+}
+
 static void text(unsigned x, unsigned y, const char *s, unsigned scale, uint16_t color)
 {
     unsigned h = 7 * scale;
@@ -295,61 +470,284 @@ static char *put_fixed(char *d, int value, unsigned scale_digits, unsigned int_d
     *d++ = '.';
     return put_u(d, mag % div, scale_digits);
 }
+static unsigned string_length(const char *s)
+{
+    unsigned length = 0;
+    while (s[length]) ++length;
+    return length;
+}
+static void draw_block(unsigned gx, unsigned gy, uint16_t color)
+{
+    fill(gx * 3U, gy * 3U, 3, 3, color);
+}
+/* Quantize clockwise angles into 32 steps for the 270-degree sweep. */
+static unsigned knob_angle_step(int dx, int dy)
+{
+    unsigned ax = (unsigned)(dx < 0 ? -dx : dx);
+    unsigned ay = (unsigned)(dy < 0 ? -dy : dy);
+    unsigned major = ax > ay ? ax : ay;
+    if (!major) return 0;
+    unsigned minor = ax < ay ? ax : ay;
+    unsigned ratio = (minor * 4U + major / 2U) / major;
+    unsigned step;
+    if (dx >= 0 && dy >= 0)
+        step = ax >= ay ? ratio : 8U - ratio;
+    else if (dx < 0 && dy >= 0)
+        step = ay >= ax ? 8U + ratio : 16U - ratio;
+    else if (dx < 0)
+        step = ax >= ay ? 16U + ratio : 24U - ratio;
+    else
+        step = ay >= ax ? 24U + ratio : 32U - ratio;
+    return step & 31U;
+}
+static void chunky_needle(unsigned cx, unsigned cy, int x1, int y1)
+{
+    int x0 = 0, y0 = 0;
+    int dx = x1 < 0 ? -x1 : x1, sx = x0 < x1 ? 1 : -1;
+    int dy = -(y1 < 0 ? -y1 : y1), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        if (x0 * x0 + y0 * y0 <= 4)
+            draw_block((unsigned)((int)cx + x0), (unsigned)((int)cy + y0), WHITE);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+static void draw_knob(unsigned cx, unsigned cy, unsigned value, int stepped, unsigned step_index)
+{
+    static const int8_t needle[25][2] = {
+        {-1, 1}, {-2, 1}, {-2, 1}, {-2, 0}, {-2, 0}, {-2, -1}, {-2, -1},
+        {-1, -1}, {-1, -1}, {-1, -2}, {-1, -2}, {0, -2}, {0, -2},
+        {1, -2}, {1, -2}, {1, -1}, {1, -1}, {2, -1}, {2, -1}, {2, 0},
+        {2, 0}, {2, 1}, {2, 1}, {1, 1}, {1, 1}
+    };
+    static const int8_t detent[5][2] = {
+        {-5, 5}, {-6, -3}, {0, -7}, {6, -3}, {5, 5}
+    };
+    unsigned active_step = value * 24U / 255U;
+    for (int dy = -5; dy <= 5; ++dy)
+        for (int dx = -5; dx <= 5; ++dx) {
+            int distance2 = dx * dx + dy * dy;
+            if (distance2 < 16 || distance2 > 25) continue;
+            unsigned angle = knob_angle_step(dx, dy);
+            unsigned progress = (angle + 32U - 12U) & 31U;
+            if (progress <= 24U)
+                draw_block((unsigned)((int)cx + dx), (unsigned)((int)cy + dy),
+                           !stepped && progress <= active_step ? KNOB_LIME : INACTIVE);
+        }
+    for (int dy = -3; dy <= 3; ++dy)
+        for (int dx = -3; dx <= 3; ++dx) {
+            int distance2 = dx * dx + dy * dy;
+            if (distance2 <= 9)
+                draw_block((unsigned)((int)cx + dx), (unsigned)((int)cy + dy),
+                           distance2 >= 4 ? LAVENDER : CAP_FILL);
+        }
+    if (stepped) {
+        for (unsigned i = 0; i < 5; ++i) {
+            int gx = (int)cx + detent[i][0] - 1;
+            int gy = (int)cy + detent[i][1] - 1;
+            uint16_t color = i == step_index ? KNOB_LIME : LAVENDER;
+            for (unsigned by = 0; by < 2; ++by)
+                for (unsigned bx = 0; bx < 2; ++bx)
+                    draw_block((unsigned)(gx + (int)bx), (unsigned)(gy + (int)by), color);
+        }
+    }
+    chunky_needle(cx, cy, needle[active_step][0], needle[active_step][1]);
+}
+static void centered_text(unsigned left, unsigned width, unsigned y, const char *s,
+                          unsigned scale, uint16_t color)
+{
+    unsigned text_width = string_length(s) * 6U * scale;
+    text(left + (width > text_width ? (width - text_width) / 2U : 0U), y, s, scale, color);
+}
+static const char *synth_param_name(unsigned bank, unsigned index)
+{
+    static const char *const names[4][5] = {
+        { "RATIO", "FLUX", "DETUNE", "ATTACK", "RELEASE" },
+        { "DRIVE", "LAG", "CUTOFF", "RESONANCE", "" },
+        { "GAP", "FEEDBACK", "CAPSTAN DRAG", "REVERB", "SHIMMER" },
+        { "FLUX ENV", "FLUX DEC", "FILTER ENV", "FILTER DEC", "CORE BAL" }
+    };
+    return names[bank][index];
+}
+static const char *synth_dial_name(unsigned bank, unsigned index)
+{
+    static const char *const names[4][5] = {
+        { "RATIO", "FLUX", "DET", "ATK", "REL" },
+        { "DRIVE", "LAG", "CUTOFF", "RESON" },
+        { "GAP", "FDBK", "CAP", "RVB", "SHIM" },
+        { "FENV", "FDEC", "HENV", "HDEC", "BAL" }
+    };
+    return names[bank][index];
+}
+static void synth_param_value(const struct tape *t, unsigned bank, unsigned index,
+                              char value[8], const char **unit)
+{
+    char *d;
+    *unit = "";
+    if (bank == 0) {
+        static const char *const ratio_name[5] = { "0.5X", "1.0X", "1.5X", "2.0X", "3.0X" };
+        switch (index) {
+        case 0: d = put_str(value, ratio_name[t->synth_ratio]); *d = 0; break;
+        case 1: d = put_u(value, t->synth_flux * 100U / 255U, 3); *d++ = '%'; *d = 0; break;
+        case 2: d = put_u(value, t->synth_detune * 25U / 255U, 2); *d = 0; *unit = "CENT"; break;
+        case 3: d = put_u(value, 5U + t->synth_attack * 395U / 255U, 3); *d = 0; *unit = "MS"; break;
+        default: d = put_u(value, 40U + t->synth_release * 1460U / 255U, 4); *d = 0; *unit = "MS"; break;
+        }
+    } else if (bank == 1) {
+        switch (index) {
+        case 0: d = put_u(value, t->synth_drive * 100U / 255U, 3); *d++ = '%'; *d = 0; break;
+        case 1: d = put_u(value, 5U + t->synth_lag * 83U / 255U, 2); *d++ = '%'; *d = 0; break;
+        case 2: d = put_u(value, 160U + t->synth_tone * 7340U / 255U, 4); *d = 0; *unit = "HZ"; break;
+        default: d = put_u(value, t->synth_resonance * 100U / 255U, 3); *d++ = '%'; *d = 0; break;
+        }
+    } else if (bank == 2) {
+        switch (index) {
+        case 0: d = put_u(value, 5U + t->synth_gap * 235U / 255U, 3); *d = 0; *unit = "MS"; break;
+        case 1: d = put_u(value, t->synth_feedback * 100U / 255U, 3); *d++ = '%'; *d = 0; break;
+        case 2: d = put_str(value, t->synth_capstan_drag ? "ON" : "OFF"); *d = 0; break;
+        case 3: d = put_u(value, t->synth_reverb * 100U / 255U, 3); *d++ = '%'; *d = 0; break;
+        default: d = put_u(value, t->synth_shimmer * 100U / 255U, 3); *d++ = '%'; *d = 0; break;
+        }
+    } else {
+        if (index == 0 || index == 2) {
+            int amount = index == 0 ? t->synth_flux_env : t->synth_filter_env;
+            *value = amount < 0 ? '-' : '+';
+            d = put_u(value + 1, (unsigned)(amount < 0 ? -amount : amount) * 100U / 127U, 3);
+            *d++ = '%'; *d = 0;
+        } else if (index == 1) {
+            d = put_u(value, 25U + t->synth_flux_decay * 3975U / 255U, 4); *d = 0; *unit = "MS";
+        } else if (index == 3) {
+            d = put_u(value, 25U + t->synth_filter_decay * 3975U / 255U, 4); *d = 0; *unit = "MS";
+        } else {
+            d = put_u(value, t->synth_core_balance * 100U / 255U, 3); *d++ = '%'; *d = 0;
+        }
+    }
+}
+static void draw_synth_param_line(const struct tape *t, unsigned bank, unsigned index)
+{
+    char value[8], line[32], *d;
+    const char *unit;
+    synth_param_value(t, bank, index, value, &unit);
+    d = put_str(line, "E");
+    *d++ = (char)('0' + index);
+    *d++ = ' ';
+    d = put_str(d, synth_param_name(bank, index));
+    *d++ = ' ';
+    d = put_str(d, value);
+    if (*unit) { *d++ = ' '; d = put_str(d, unit); }
+    *d = 0;
+    text(6, 52U + index * 17U, line, 1, TEXT);
+}
+static void draw_synth_dial(const struct tape *t, unsigned bank, unsigned index,
+                            unsigned count, const char *label)
+{
+    static const uint8_t row_x[5] = { 13, 27, 40, 53, 67 };
+    static const uint8_t four_x[4] = { 13, 31, 49, 67 };
+    unsigned gx = count == 4 ? four_x[index] : row_x[index], gy = 32;
+    unsigned cx = gx * 3U + 1U, cy = gy * 3U + 1U;
+    unsigned value;
+    if (bank == 0) {
+        switch (index) {
+        case 0: value = t->synth_ratio * 255U / 4U; break;
+        case 1: value = t->synth_flux; break;
+        case 2: value = t->synth_detune; break;
+        case 3: value = t->synth_attack; break;
+        default: value = t->synth_release; break;
+        }
+    } else if (bank == 1) {
+        const uint8_t positions[4] = { t->synth_drive, t->synth_lag, t->synth_tone, t->synth_resonance };
+        value = positions[index];
+    } else if (bank == 2) {
+        const uint8_t positions[5] = {
+            t->synth_gap, t->synth_feedback, t->synth_capstan_drag ? 255 : 0,
+            t->synth_reverb, t->synth_shimmer
+        };
+        value = positions[index];
+    } else {
+        const uint8_t positions[5] = {
+            (uint8_t)((int)t->synth_flux_env + 127),
+            t->synth_flux_decay,
+            (uint8_t)((int)t->synth_filter_env + 127),
+            t->synth_filter_decay,
+            t->synth_core_balance
+        };
+        value = positions[index];
+    }
+    if (bank == 3 && (index == 0 || index == 2)) value = value * 255U / 254U;
+    if (bank == 2 && index == 2)
+        fill(cx - 6U, cy - 6U, 12, 12, t->synth_capstan_drag ? KNOB_LIME : INACTIVE);
+    else
+        draw_knob(gx, gy, value, bank == 0 && index == 0, t->synth_ratio);
+    centered_text(cx - 23U, 46U, cy + 24U, label, 1, DIM);
+}
+static void right_text(unsigned y, const char *s, unsigned scale, uint16_t color)
+{
+    unsigned width = string_length(s) * 6U * scale;
+    text(width < TAPE_UI_W - 6U ? TAPE_UI_W - 6U - width : 0U, y, s, scale, color);
+}
+static int synth_knobs_visible(const struct tape_ui *ui)
+{
+    return ui->synth_value_active && ui->synth_value_bank == ui->synth_bank &&
+           (int32_t)(ui->synth_value_until - ui->now_ms) > 0;
+}
+static void draw_synth_popup(const struct tape_ui *ui)
+{
+    if (!synth_knobs_visible(ui)) return;
+    char value[8], label[24], *d;
+    const char *unit;
+    unsigned bank = ui->synth_value_bank, index = ui->synth_value_index;
+    synth_param_value(ui->tape, bank, index, value, &unit);
+    d = put_str(label, "E");
+    *d++ = (char)('0' + index);
+    *d++ = ' ';
+    d = put_str(d, synth_param_name(bank, index));
+    *d = 0;
+    right_text(177, label, 1, DIM);
+    right_text(188, value, 2, ACCENT);
+    right_text(204, unit, 1, DIM);
+}
 
 void tape_ui_paint(const struct tape_ui *ui, unsigned y0, unsigned rows, uint16_t *pixels)
 {
     const struct tape *t = ui->tape;
     band.y0 = y0; band.rows = rows; band.px = pixels;
+    if (ui->splash_active) {
+        splash_paint(ui);
+        return;
+    }
     fill(0, y0, TAPE_UI_W, rows, BACK);
 
     if (ui->page == PAGE_SYNTH) {
-        static const char *ratio_name[5] = { "0.5X", "1.0X", "1.5X", "2.0X", "3.0X" };
-        char line[32], *d;
         text(12, 8, "BIAS HEAD", 2, ACCENT);
-        text(12, 34, ui->synth_bank == 0 ? "1/3  OSCILLATOR" :
-             ui->synth_bank == 1 ? "2/3  MAGNETIC CORE" : "3/3  HEAD FEEDBACK", 1, DIM);
-        if (ui->synth_bank == 0) {
-            d = put_str(line, "E0 RATIO "); d = put_str(d, ratio_name[t->synth_ratio]); *d = 0;
-            text(12, 54, line, 1, TEXT);
-            d = put_str(line, "E1 FLUX "); d = put_u(d, t->synth_flux * 100U / 255U, 3); *d++ = '%'; *d = 0;
-            text(12, 72, line, 1, TEXT);
-            d = put_str(line, "E2 DETUNE "); d = put_u(d, t->synth_detune * 25U / 255U, 2); d = put_str(d, " CENT"); *d = 0;
-            text(12, 90, line, 1, TEXT);
-            d = put_str(line, "E3 ATTACK "); d = put_u(d, 5U + t->synth_attack * 395U / 255U, 3); d = put_str(d, " MS"); *d = 0;
-            text(12, 108, line, 1, TEXT);
-            d = put_str(line, "E4 RELEASE "); d = put_u(d, 40U + t->synth_release * 1460U / 255U, 4); d = put_str(d, " MS"); *d = 0;
-            text(12, 126, line, 1, TEXT);
-        } else if (ui->synth_bank == 1) {
-            d = put_str(line, "E0 DRIVE "); d = put_u(d, t->synth_drive * 100U / 255U, 3); *d++ = '%'; *d = 0;
-            text(12, 54, line, 1, TEXT);
-            d = put_str(line, "E1 LAG "); d = put_u(d, 5U + t->synth_lag * 83U / 255U, 2); d = put_str(d, "%"); *d = 0;
-            text(12, 72, line, 1, TEXT);
-            d = put_str(line, "E2 CUTOFF "); d = put_u(d, 160U + t->synth_tone * 7340U / 255U, 4); d = put_str(d, " HZ"); *d = 0;
-            text(12, 90, line, 1, TEXT);
-            d = put_str(line, "E3 RESONANCE "); d = put_u(d, t->synth_resonance * 100U / 255U, 3); *d++ = '%'; *d = 0;
-            text(12, 108, line, 1, TEXT);
+        text(12, 34, ui->synth_bank == 0 ? "1/4  OSCILLATOR" :
+             ui->synth_bank == 1 ? "2/4  MAGNETIC CORE" :
+             ui->synth_bank == 2 ? "3/4  HEAD FEEDBACK" : "4/4  MOTION", 1, DIM);
+        unsigned count = ui->synth_bank == 1 ? 4U : 5U;
+        if (synth_knobs_visible(ui)) {
+            for (unsigned i = 0; i < count; ++i)
+                draw_synth_dial(t, ui->synth_bank, i, count,
+                                synth_dial_name(ui->synth_bank, i));
         } else {
-            d = put_str(line, "E0 GAP "); d = put_u(d, 5U + t->synth_gap * 235U / 255U, 3); d = put_str(d, " MS"); *d = 0;
-            text(12, 54, line, 1, TEXT);
-            d = put_str(line, "E1 FEEDBACK "); d = put_u(d, t->synth_feedback * 100U / 255U, 3); *d++ = '%'; *d = 0;
-            text(12, 72, line, 1, TEXT);
-            text(12, 90, t->synth_capstan_drag ? "E2 CAPSTAN DRAG ON" : "E2 CAPSTAN DRAG OFF", 1, TEXT);
-            d = put_str(line, "E3 REVERB "); d = put_u(d, t->synth_reverb * 100U / 255U, 3); *d++ = '%'; *d = 0;
-            text(12, 108, line, 1, TEXT);
-            d = put_str(line, "E4 SHIMMER "); d = put_u(d, t->synth_shimmer * 100U / 255U, 3); *d++ = '%'; *d = 0;
-            text(12, 126, line, 1, TEXT);
+            for (unsigned i = 0; i < count; ++i)
+                draw_synth_param_line(t, ui->synth_bank, i);
         }
-        text(12, 158, t->synth_record_full ? "TAPE FULL" :
+
+        text(12, 161, t->synth_record_full ? "TAPE FULL" :
              t->grain_enabled && t->rec ? "MICRO: REC BLOCKED" :
              t->rec ? "REC ARMED" : "REC OFF", 1, t->rec ? RED : DIM);
-        text(12, 180, ui->synth_selected ? "KEYS: SYNTH C3 TO D5" : "KEYS: SAMPLES", 1, ACCENT);
+        text(12, 177, ui->synth_selected ? "KEYS: SYNTH C3 TO D5" : "KEYS: SAMPLES", 1, ACCENT);
         if (ui->synth_selected) {
-            d = put_str(line, "OCTAVE ");
+            char value[24], *d;
+            d = put_str(value, "OCTAVE ");
             *d++ = t->synth_octave < 0 ? '-' : '+';
             d = put_u(d, (unsigned)(t->synth_octave < 0 ? -t->synth_octave : t->synth_octave), 1);
             d = put_str(d, "  OCT-/OCT+"); *d = 0;
-            text(12, 194, line, 1, ACCENT);
+            text(12, 191, value, 1, ACCENT);
         }
+        draw_synth_popup(ui);
         text(6, 219, "E5 BANK   E6 TAPE BEND", 1, DIM);
         text(6, 231, "LFO: OCT KEYS OR REW/FF", 1, DIM);
         return;
