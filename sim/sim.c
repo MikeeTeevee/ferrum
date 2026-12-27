@@ -3,9 +3,10 @@
 #include <stdint.h>
 #include "tape.h"
 #include "tape_ui.h"
+#include "pads_b.h"
 
 #define EXPORT(n) __attribute__((export_name(n)))
-enum { PAD_MAX = 64000, AUDIO_MAX = 4096 };
+enum { PAD_MAX = 80000, AUDIO_MAX = 4096 };
 
 static struct tape tape;
 static struct tape_ui ui;
@@ -23,11 +24,21 @@ static int32_t block[FM1_BLOCK_FRAMES * 2];
 void *memcpy(void *dst, const void *src, size_t n) { return __builtin_memcpy(dst, src, n); }
 void *memset(void *dst, int c, size_t n) { return __builtin_memset(dst, c, n); }
 
+void sim_pad_commit(unsigned pad, unsigned frames);
 EXPORT("sim_init") void sim_init(void)
 {
     tape_init(&tape);
     tape_cache_bind(&tape, tape_cache, TAPE_MAX_SECONDS * TAPE_RATE);
     tape_ui_init(&ui, &tape);
+    /* Both banks are generated here; the idle delay line is the scratch memory. */
+    for (unsigned v = 0; v < BANKB_VOICES; ++v) {
+        unsigned fa = banka_frames(v, 32000, 0), fb = bankb_frames(v, 32000, 0);
+        if (fa <= PAD_MAX && !banka_render(v, 32000, fa, pad_pcm[v], NULL, tape.delay_buf, TAPE_DELAY_FRAMES))
+            sim_pad_commit(v, fa);
+        if (fb <= PAD_MAX && !bankb_render(v, 32000, fb, pad_pcm[8 + v], NULL, tape.delay_buf, TAPE_DELAY_FRAMES))
+            sim_pad_commit(8 + v, fb);
+    }
+    memset(tape.delay_buf, 0, sizeof tape.delay_buf);
 }
 
 /* JS writes pad samples here (mono int16 at 32 kHz), then calls sim_pad_commit. */
@@ -81,9 +92,12 @@ EXPORT("sim_slot_import") int sim_slot_import(unsigned index, int format)
     if (index >= TAPE_SAVE_SLOTS || count > TAPE_MAX_HITS) return -1;
     if (!seconds && !count) return tape_slot_import(&tape, index, 0, NULL, 0, NULL);
     if (seconds < TAPE_MIN_SECONDS || seconds > TAPE_MAX_SECONDS) return -1;
-    if (format < 0 || format > 4) return -1;
-    unsigned base = format ? 2 + TAPE_PADS : 2, stride = format == 4 ? 9 : format == 3 ? 7 : format == 2 ? 4 : 2;
-    for (unsigned p = 0; format && p < TAPE_PADS; ++p) {
+    if (format < 0 || format > 5) return -1;
+    /* Formats 1-4 predate bank B: eight pad mixes, and pad 8 meant the synth. */
+    unsigned mixes = format == 5 ? TAPE_PADS : 8U;
+    unsigned base = format ? 2 + mixes : 2, stride = format >= 4 ? 9 : format == 3 ? 7 : format == 2 ? 4 : 2;
+    for (unsigned p = 0; p < TAPE_PADS; ++p) slot_mix[p] = (struct tape_pad_mix){ 200, 40, 40, 0 };
+    for (unsigned p = 0; format && p < mixes; ++p) {
         uint32_t m = slot_io[2 + p];
         int pitch = (int8_t)(m >> 24);
         if (pitch < -12 || pitch > 12) return -1;
@@ -95,10 +109,14 @@ EXPORT("sim_slot_import") int sim_slot_import(unsigned index, int format)
         if (format >= 2 && (slot_io[base + 2 + i * stride] & 0xffff0000U)) return -1;
         if (format >= 3 && (slot_io[base + 6 + i * stride] & 0xffffff00U)) return -1;
         if (format == 3 && (slot_io[base + 4 + i * stride] & 255U) > 1) return -1;
-        if (format == 4 && (slot_io[base + 8 + i * stride] & 0xffffff00U)) return -1;
+        if (format >= 4 && (slot_io[base + 8 + i * stride] & 0xffffff00U)) return -1;
         memset(&slot_hits[i], 0, sizeof slot_hits[i]);
         slot_hits[i].pos = slot_io[base + i * stride];
         slot_hits[i].pad = (uint8_t)packed;
+        if (format < 5) {
+            if (slot_hits[i].pad > 8) return -1;
+            if (slot_hits[i].pad == 8) slot_hits[i].pad = TAPE_SYNTH_PAD;
+        }
         slot_hits[i].vel = (uint8_t)(packed >> 8);
         if (format >= 2) {
             slot_hits[i].note = (uint8_t)(packed >> 16);
@@ -116,7 +134,7 @@ EXPORT("sim_slot_import") int sim_slot_import(unsigned index, int format)
                 .feedback = (uint8_t)slot_io[base + 6 + i * stride]
             };
         }
-        if (format == 4) {
+        if (format >= 4) {
             uint32_t a = slot_io[base + 7 + i * stride];
             slot_hits[i].synth.flux_env = (int8_t)a;
             slot_hits[i].synth.flux_decay = (uint8_t)(a >> 8);

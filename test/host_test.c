@@ -3,6 +3,7 @@
 #define TAPE_HOST 1
 #include "../tape/tape.h"
 #include "../tape/tape_ui.h"
+#include "../tape/pads_b.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,7 @@ static int16_t decay_sample[16000];
 static int16_t tape_cache[TAPE_MAX_SECONDS * TAPE_RATE * 2];
 static FILE *wav;
 static uint32_t wav_frames;
+static void banded_paint_matches(const struct tape_ui *ui);
 
 /* Existing instrument tests start after the startup screen. */
 static void init_normal_ui(struct tape_ui *ui, struct tape *tape)
@@ -152,32 +154,46 @@ static void test_dub_and_loop(void)
 
 static void test_per_hit_decay(void)
 {
-    fresh(5);
     for (unsigned i = 0; i < sizeof decay_sample / sizeof decay_sample[0]; ++i)
         decay_sample[i] = 10000;
-    bind_pad(0, decay_sample, sizeof decay_sample / sizeof decay_sample[0]);
-    tp.pad[0].level = 255;
-    tp.pad[0].reverb = tp.pad[0].delay = 0;
-    tp.decay = 0;
-    tape_trigger(&tp, 0, 127);
-
-    int32_t out[B * 2];
-    double early = 0, late = 0;
-    for (unsigned block = 0; block < 200; ++block) {
-        tape_render(&tp, out);
-        double sum = 0;
-        for (unsigned i = 0; i < B; ++i) {
-            double sample = out[2 * i] / 256.0;
-            sum += sample * sample;
+    double level[7] = {0};
+    for (unsigned mode = 0; mode < 7; ++mode) {
+        fresh(5);
+        tape_cache_bind(&tp, NULL, 0);
+        bind_pad(0, decay_sample, sizeof decay_sample / sizeof decay_sample[0]);
+        tp.pad[0].level = 255;
+        tp.pad[0].reverb = tp.pad[0].delay = 0;
+        tp.decay = 0;
+        tp.tape_fx_enabled = mode != 0 && mode < 5;
+        tp.rec = mode == 2;
+        if (mode != 3 && mode != 5) {
+            tape_set_motion(&tp, TAPE_PLAY);
+            tp.speed_q16 = tp.base_speed = 65536;
         }
-        double rms = sqrt(sum / B);
-        if (block == 0) early = rms;
-        if (!tp.voice[0].active) {
-            late = rms;
-            break;
+        if (mode < 3) {
+            tp.hit[0] = (struct tape_hit){ .pos = 0, .pad = 0, .vel = 127 };
+            tp.nhits = 1;
+            tp.pos = tp.frac = 0;
+        } else {
+            tape_trigger(&tp, 0, 127);
+        }
+        int32_t out[B * 2];
+        for (unsigned block = 0; block < 90; ++block) {
+            tape_render(&tp, out);
+            if (block == 89) {
+                for (unsigned i = 0; i < B; ++i) {
+                    double sample = out[2 * i] / 256.0;
+                    level[mode] += sample * sample;
+                }
+                level[mode] = sqrt(level[mode] / B);
+            }
         }
     }
-    CHECK(early > late * 4, "E4 decays within a hit (early %.1f, late %.1f)", early, late);
+    CHECK(level[1] < level[0] * 0.5 && level[1] > 0,
+          "enabled tape decay fades replayed pads (off %.1f, on %.1f)", level[0], level[1]);
+    CHECK(fabs(level[2] - level[1]) < 1, "tape decay applies during REC + PLAY");
+    CHECK(fabs(level[3] - level[5]) < 1 && fabs(level[4] - level[6]) < 1,
+          "tape decay does not affect live pads, stopped or playing");
 }
 
 static void test_pad_edge_fades(void)
@@ -243,11 +259,233 @@ static void test_cache_control_invalidation(void)
     CHECK(!tp.cache_valid, "pad FX edits invalidate processed audio cache");
 
     controls.encoders[1] = 0;
-    controls.encoders[3] = 1;
+    controls.encoders[4] = 1;
     ui.page = PAGE_TAPEFX;
+    tp.tape_fx_enabled = 1;
     tp.cache_valid = 1;
     tape_ui_update(&ui, &controls, 1);
     CHECK(!tp.cache_valid, "hiss edits invalidate processed audio cache");
+    controls.encoders[4] = 0;
+    controls.encoders[5] = -1;
+    tp.cache_valid = 1;
+    tape_ui_update(&ui, &controls, 2);
+    CHECK(!tp.cache_valid, "decay edits invalidate processed audio cache");
+}
+
+static void test_bank_b(void)
+{
+    static int16_t scratch[6000];
+    static int16_t a[80000], b[80000];
+    for (unsigned v = 0; v < 2 * BANKB_VOICES; ++v) {
+        unsigned bank_a = v < BANKB_VOICES, vi = v & 7U;
+        unsigned n = bank_a ? banka_frames(vi, 32000, 0) : bankb_frames(vi, 32000, 0);
+        CHECK(n > 0 && n <= 80000 && bankb_scratch_words(32000) <= 6000, "bank B voice %u length", v);
+        CHECK((bank_a ? banka_render : bankb_render)(vi, 32000, n, a, NULL, scratch, 6000) == 0, "bank B voice %u renders", v);
+        CHECK((bank_a ? banka_render : bankb_render)(vi, 32000, n, b, NULL, scratch, 6000) == 0 && !memcmp(a, b, n * sizeof a[0]),
+              "bank B voice %u is deterministic", v);
+        int peak = 0;
+        for (unsigned i = 0; i < n; ++i) peak = abs(a[i]) > peak ? abs(a[i]) : peak;
+        CHECK(peak > 1000 && peak <= 30000, "bank B voice %u audible and limited (peak %d)", v, peak);
+    }
+}
+
+static void test_bank_flip(void)
+{
+    fresh(5);
+    struct tape_ui ui;
+    struct tape_controls c = {0};
+    tape_ui_init(&ui, &tp);
+    c.buttons = 1U << BTN_GLO;
+    tape_ui_update(&ui, &c, 0);
+    CHECK(ui.page == PAGE_SAMPLES && ui.sel_pad == 0, "first GLO opens samples without flipping");
+    c.buttons = 0; tape_ui_update(&ui, &c, 1);
+    c.buttons = 1U << BTN_GLO; tape_ui_update(&ui, &c, 2);
+    CHECK(ui.sel_pad == 8, "second GLO flips to bank B");
+    c.buttons = 0; tape_ui_update(&ui, &c, 3);
+    c.buttons = 1U << BTN_GLO; tape_ui_update(&ui, &c, 4);
+    CHECK(ui.sel_pad == 0, "third GLO flips back to bank A");
+}
+static void test_tape_fx_encoders(void)
+{
+    fresh(5);
+    struct tape_ui ui;
+    struct tape_controls controls = {0};
+    tape_ui_init(&ui, &tp);
+    ui.page = PAGE_TAPEFX;
+    static uint16_t pixels[240 * 240], off[26 * 240], notice[26 * 240];
+    tape_ui_paint(&ui, 0, 240, pixels);
+    memcpy(off, pixels + 214 * 240, sizeof off);
+    CHECK(!tp.tape_fx_enabled && pixels[225 * 240 + 171] == 0x3186 &&
+          pixels[218 * 240 + 6] == 0xbf6c,
+          "tape FX starts off with a grey toggle");
+    banded_paint_matches(&ui);
+    controls.encoders[0] = 1;
+    controls.encoders[1] = 1;
+    controls.encoders[2] = 2;
+    controls.encoders[3] = 3;
+    controls.encoders[4] = 4;
+    controls.encoders[5] = -5;
+    controls.encoders[6] = 1;
+    tp.cache_valid = 1;
+    tape_ui_update(&ui, &controls, 0);
+    CHECK(tp.wow == 4 && tp.flutter == 8 && tp.wobble == 12 && tp.hiss == 16 &&
+          tp.decay == 235 && tp.bend == 40,
+          "EDIT E1-E5 control wow through decay in order and E6 remains pitch bend");
+    CHECK(!tp.cache_valid, "EDIT hiss and decay invalidate the cache");
+    CHECK(tp.tape_fx_enabled, "EDIT E0 enables tape effects");
+    tape_ui_paint(&ui, 0, 240, pixels);
+    memcpy(notice, pixels + 214 * 240, sizeof notice);
+    int same_label = 1;
+    for (unsigned y = 214; y < 240; ++y)
+        for (unsigned x = 0; x < 240; ++x)
+            if ((x < 165 || x >= 177 || y < 219 || y >= 231) &&
+                pixels[y * 240 + x] != off[(y - 214) * 240 + x]) same_label = 0;
+    CHECK(pixels[225 * 240 + 171] == 0xb78a && same_label,
+          "enabled tape FX shows the same label with a green toggle");
+    banded_paint_matches(&ui);
+
+    memset(controls.encoders, 0, sizeof controls.encoders);
+    tape_ui_update(&ui, &controls, 1999);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(!memcmp(notice, pixels + 214 * 240, sizeof notice),
+          "green tape FX notice remains visible for two seconds");
+    tape_ui_update(&ui, &controls, 2000);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(memcmp(notice, pixels + 214 * 240, sizeof notice) &&
+          pixels[225 * 240 + 171] != 0xb78a,
+          "tape FX settings replace the notice after two seconds");
+    banded_paint_matches(&ui);
+
+    controls.encoders[0] = 1;
+    controls.encoders[3] = 1;
+    tp.cache_valid = 1;
+    tape_ui_update(&ui, &controls, 2001);
+    CHECK(tp.wow == 4 && tp.wobble == 12 && !tp.tape_fx_enabled && !tp.cache_valid &&
+          !ui.tape_fx_value_active,
+          "E0 disables tape FX before processing other knobs and clears the readout");
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(!memcmp(off, pixels + 214 * 240, sizeof off),
+          "disabling immediately restores the grey tape FX notice");
+    memset(controls.encoders, 0, sizeof controls.encoders);
+    for (unsigned i = 1; i <= 5; ++i) controls.encoders[i] = 1;
+    controls.encoders[6] = 1;
+    tp.cache_valid = 1;
+    tape_ui_update(&ui, &controls, 2002);
+    CHECK(tp.wow == 4 && tp.flutter == 8 && tp.wobble == 12 && tp.hiss == 16 &&
+          tp.decay == 235 && tp.bend == 80 && tp.cache_valid && !ui.tape_fx_value_active,
+          "disabled tape FX ignores all five knobs without affecting E6 or the cache");
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(!memcmp(off, pixels + 214 * 240, sizeof off),
+          "ignored tape FX knob movements leave the disabled notice visible");
+    memset(controls.encoders, 0, sizeof controls.encoders);
+    controls.encoders[0] = -1;
+    controls.encoders[3] = 1;
+    uint32_t start = UINT32_MAX - 1000U;
+    tape_ui_update(&ui, &controls, start);
+    CHECK(tp.tape_fx_enabled && tp.wow == 4 && tp.flutter == 8 && tp.wobble == 16 &&
+          tp.hiss == 16 && tp.decay == 235 && ui.tape_fx_value_active,
+          "E0 restores the settings and processes a simultaneous knob movement");
+    controls.encoders[0] = 0;
+    controls.encoders[3] = 0;
+    tape_ui_update(&ui, &controls, start + 1999U);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[225 * 240 + 171] == 0xb78a, "notice survives clock wrap until two seconds");
+    tape_ui_update(&ui, &controls, start + 2000U);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[225 * 240 + 171] != 0xb78a, "settings appear after clock wrap");
+}
+
+static void test_tape_fx_transport(void)
+{
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        fresh(5);
+        tape_cache_bind(&tp, NULL, 0);
+        tp.tape_fx_enabled = mode != 0;
+        tp.wow = tp.flutter = tp.wobble = tp.hiss = 255;
+        if (mode == 3) tp.rec = 1;
+        if (mode != 1) {
+            tape_set_motion(&tp, mode == 4 ? TAPE_FF : TAPE_PLAY);
+            tp.speed_q16 = tp.base_speed = 65536;
+        }
+        if (mode == 5) tape_key_speed(&tp, 1, 65536);
+        int32_t out[B * 2];
+        tape_render(&tp, out);
+        int active = mode == 2 || mode == 3;
+        CHECK((tp.lfo_wow != 0) == active && (tp.lfo_flut != 0) == active,
+              "tape modulation follows the toggle and PLAY state (mode %u)", mode);
+        if (mode < 4) {
+            int audible = 0;
+            for (unsigned i = 0; i < B * 2; ++i) audible |= out[i] != 0;
+            CHECK(audible == active, "hiss follows the toggle and PLAY state (mode %u)", mode);
+        }
+    }
+}
+
+static void test_page_mapping(void)
+{
+    static const unsigned buttons[] = { BTN_HOME, BTN_FX, BTN_SEL, BTN_ENV };
+    static const unsigned pages[] = { PAGE_TAPE, PAGE_PADFX, PAGE_SHUTTLE, PAGE_TAPEFX };
+    static uint16_t pixels[240 * 240];
+    struct tape_ui ui;
+    struct tape_controls c = {0};
+    fresh(5);
+    tape_ui_init(&ui, &tp);
+    for (unsigned i = 0; i < 4; ++i) {
+        c.buttons = 1U << buttons[i];
+        tape_ui_update(&ui, &c, 2 * i);
+        CHECK(ui.page == pages[i] && (tape_ui_leds(&ui) & (1U << buttons[i])),
+              "primary page %u opens from its button and lights its LED", i + 1);
+        for (unsigned recording = 0; recording < 2; ++recording) {
+            tp.rec = (uint8_t)recording;
+            tape_ui_paint(&ui, 0, 240, pixels);
+            for (unsigned dot = 0; dot < 4; ++dot)
+                CHECK(pixels[146 * 240 + 209 + dot * 8] == (dot == i ? 0xbf6c : 0x2104),
+                      "primary page %u highlights indicator %u", i + 1, dot + 1);
+            for (unsigned x = 236; x < 240; ++x)
+                CHECK(pixels[146 * 240 + x] == 0, "page indicators leave a right margin");
+            if (recording)
+                CHECK(pixels[146 * 240 + 194] == 0xf800 && pixels[146 * 240 + 205] == 0,
+                      "REC remains clear of the page indicators");
+        }
+        tp.rec = 0;
+        c.buttons = 0;
+        tape_ui_update(&ui, &c, 2 * i + 1);
+    }
+
+    c.buttons = 1U << BTN_ARP;
+    tape_ui_update(&ui, &c, 10);
+    CHECK(ui.page == PAGE_SYNTH && ui.synth_selected && (tape_ui_leds(&ui) & (1U << BTN_ARP)),
+          "ARP opens and selects synth");
+    c.buttons = 1U << BTN_LFO;
+    tape_ui_update(&ui, &c, 11);
+    CHECK(ui.synth_selected && ui.page == PAGE_SYNTH, "LFO only toggles instruments on HOME");
+    c.buttons = 1U << BTN_GLO;
+    tape_ui_update(&ui, &c, 12);
+    CHECK(ui.page == PAGE_SAMPLES && !ui.synth_selected && (tape_ui_leds(&ui) & (1U << BTN_GLO)),
+          "GLO opens and selects pads");
+    c.buttons = 0;
+    tape_ui_update(&ui, &c, 13);
+    c.buttons = 1U << BTN_GLO;
+    tape_ui_update(&ui, &c, 14);
+    CHECK(ui.sel_pad == 8, "GLO still switches sample banks");
+
+    c.buttons = 1U << BTN_ARP;
+    tape_ui_update(&ui, &c, 15);
+    tp.hit[0] = (struct tape_hit){ .pos = tp.pos, .pad = 0, .vel = 100 };
+    tp.nhits = 1;
+    c.buttons = 1U << BTN_EDIT;
+    c.keys = 1U;
+    tape_ui_update(&ui, &c, 16);
+    CHECK(ui.page == PAGE_SCRUB && (tape_ui_leds(&ui) & (1U << BTN_EDIT)) &&
+          tp.scrub_pad == 1 && !tp.synth_keys && tp.trig_head == tp.trig_tail,
+          "EDIT opens scrub without playing a pad or synth");
+    int32_t out[B * 2];
+    tape_render(&tp, out);
+    CHECK(tp.nhits == 0, "holding a pad on the scrub screen erases its hit");
+    c.buttons = 1U << BTN_HOME;
+    c.keys = 0;
+    tape_ui_update(&ui, &c, 17);
+    CHECK(!tp.scrub_pad && ui.synth_selected, "leaving scrub restores the selected instrument");
 }
 
 static void test_scrub(void)
@@ -339,6 +577,7 @@ static void test_effects(void)
     run(2.5);
     run(3.0);
     CHECK(speed_max - speed_min < 200, "steady with no flutter, spread %d", speed_max - speed_min);
+    tp.tape_fx_enabled = 1;
     tp.wow = 200; tp.flutter = 200; tp.wobble = 200;
     run(3.0);
     CHECK(speed_max - speed_min > 1500 && speed_max - speed_min < 10000, "wow/flutter spread %d",
@@ -407,7 +646,18 @@ static void test_saved_cassettes(void)
           "loading restores saved loop and hits");
     CHECK(tp.pos < B && tp.motion == TAPE_STOP && tp.rec == 0,
           "loading starts at the beginning with transport stopped");
-    CHECK(tape_slot_load(&tp, 2) != 0, "empty cassette cannot be loaded");
+    tp.pad[0].level = 91;
+    tp.pos = TAPE_RATE;
+    tp.rec = 1;
+    tp.motion = TAPE_PLAY;
+    CHECK(tape_slot_load(&tp, 2) == 0, "queue empty cassette load");
+    run(0.01);
+    CHECK(tp.nhits == 0 && tp.length == 7 * TAPE_RATE && tp.pad[0].level == 91,
+          "empty cassette loads a blank loop with current length and pad settings");
+    CHECK(tp.pos == 0 && tp.motion == TAPE_STOP && !tp.rec && !tape_slot_get(&tp, 2)->valid,
+          "blank load stops at the beginning without saving the slot");
+    CHECK(slot->valid && slot->nhits == 2, "blank load preserves saved cassettes");
+    CHECK(tape_slot_load(&tp, TAPE_SAVE_SLOTS) != 0, "out-of-range cassette cannot be loaded");
     CHECK(tape_slot_save(&tp, TAPE_SAVE_SLOTS) != 0, "out-of-range cassette cannot be saved");
 
     struct tape_hit invalid = { .pos = TAPE_RATE, .pad = TAPE_PADS + 1, .vel = 100 };
@@ -457,12 +707,12 @@ static void test_sample_page(void)
     c.buttons = 0; c.encoders[0] = 2; tape_ui_update(&ui, &c, 10);
     c.encoders[0] = 0;
     CHECK(ui.page == PAGE_SAMPLES && ui.sel_pad == 2, "GLO opens samples, E0 selects pad");
-    c.encoders[1] = -5; c.encoders[2] = 3; c.encoders[3] = 2; c.encoders[4] = 20;
+    c.encoders[2] = -5; c.encoders[3] = 3; c.encoders[4] = 2; c.encoders[5] = 20;
     tape_ui_update(&ui, &c, 20);
     CHECK(tp.pad[2].level == 180 && tp.pad[2].reverb == 52 && tp.pad[2].delay == 48,
-          "E1-E3 adjust volume, reverb, delay of the selected pad");
-    CHECK(tp.pad[2].pitch == 12, "pitch clamps at +12");
-    c.encoders[4] = -40; tape_ui_update(&ui, &c, 30);
+          "E2-E4 adjust volume, reverb, delay of the selected pad");
+    CHECK(tp.pad[2].pitch == 12, "E5 pitch clamps at +12");
+    c.encoders[2] = c.encoders[3] = c.encoders[4] = 0; c.encoders[5] = -40; tape_ui_update(&ui, &c, 30);
     CHECK(tp.pad[2].pitch == -12 && tp.pad[0].pitch == 0, "pitch clamps at -12, other pads untouched");
 
     fresh(8);
@@ -581,24 +831,26 @@ static void test_shuttle_and_ui(void)
     c.keys = 0; tape_ui_update(&ui, &c, 50);
     run(0.1);
     CHECK(tp.nhits == 1, "pad key dubs, hits %u", tp.nhits);
-    c.knob = 1023; tape_ui_update(&ui, &c, 60);
-    CHECK(tp.freak == 255, "knob drives freak out");
-    c.knob = 0; tape_ui_update(&ui, &c, 70);
-    CHECK(tp.freak == 0, "knob back to zero");
+    c.knob = 1023; c.encoders[6] = 20; tape_ui_update(&ui, &c, 60);
+    CHECK(tp.freak == 255 && tp.bend == 0, "E6 drives freak out on the home page");
+    c.encoders[6] = -20; tape_ui_update(&ui, &c, 70);
+    CHECK(tp.freak == 0, "E6 turns freak out back down; the volume knob does not drive it");
+    c.encoders[6] = 0; c.knob = 0;
     c.buttons = 1U << BTN_OCT_UP; tape_ui_update(&ui, &c, 80);
     CHECK(tp.motion == TAPE_FF, "OCT UP is fast forward");
     c.buttons = 1U << BTN_OCT_DOWN; tape_ui_update(&ui, &c, 90);
     CHECK(tp.motion == TAPE_REW, "OCT DOWN is rewind");
     c.buttons = 0; tape_ui_update(&ui, &c, 100);
     CHECK(tp.motion == TAPE_PLAY, "release returns to play");
+    ui.page = PAGE_TAPEFX;
     c.encoders[6] = 10; tape_ui_update(&ui, &c, 110);
-    CHECK(tp.bend == 400, "encoder bends pitch, %d", tp.bend);
-    c.encoders[6] = 0;
-    c.buttons = 1U << BTN_SCL; c.keys = 1U << 0; tape_ui_update(&ui, &c, 120);
-    CHECK(tp.scrub_pad == 1, "SCL + pad scrubs pad 1");
+    CHECK(tp.bend == 400, "E6 bends pitch off the home page, %d", tp.bend);
+    c.encoders[6] = 0; ui.page = PAGE_TAPE;
+    c.buttons = 1U << BTN_EDIT; c.keys = 1U << 0; tape_ui_update(&ui, &c, 120);
+    CHECK(ui.page == PAGE_SCRUB && tp.scrub_pad == 1, "EDIT and pad scrub pad 1");
     c.buttons = 0; c.keys = 0; tape_ui_update(&ui, &c, 130);
     CHECK(tp.scrub_pad == 0, "scrub releases");
-    c.buttons = 1U << BTN_ARP; tape_ui_update(&ui, &c, 140);
+    c.buttons = 1U << BTN_SEL; tape_ui_update(&ui, &c, 140);
     c.buttons = 0; c.keys = 1U << 26; tape_ui_update(&ui, &c, 150);
     CHECK(ui.page == PAGE_SHUTTLE && tp.key_active && tp.key_speed_q16 > 15 * 65536, "shuttle page, key 26 is 16x FF");
     c.keys = (1U << 26) | (1U << 2); tape_ui_update(&ui, &c, 160);
@@ -825,7 +1077,7 @@ static void test_micro_loop_position_control(void)
     tape_render(&tp, out);
     CHECK(tp.grain_start_q16 == previous_start - (int64_t)(TAPE_RATE / 10) * 65536,
           "E1 moves a held window without restarting creep");
-    c.buttons = 1U << BTN_ARP;
+    c.buttons = 1U << BTN_SEL;
     c.encoders[3] = -1;
     tape_ui_update(&ui, &c, 6);
     c.buttons = 0;
@@ -866,6 +1118,60 @@ static void test_micro_loop_position_control(void)
     CHECK(!ui.beat_grid, "E3 turns the beat grid off");
 }
 
+static void test_synth_encoder_mapping(void)
+{
+    fresh(5);
+    struct tape_ui ui;
+    struct tape_controls c = {0};
+    tape_ui_init(&ui, &tp);
+    ui.page = PAGE_SYNTH;
+
+    for (unsigned bank = 0; bank < 4; ++bank) {
+        unsigned offset = bank == 1 ? 2 : 1;
+        unsigned count = bank == 1 ? 4 : 5;
+        if (bank) {
+            c.encoders[0] = 1;
+            tape_ui_update(&ui, &c, bank * 100);
+            c.encoders[0] = 0;
+            CHECK(ui.synth_bank == bank && !ui.synth_value_active,
+                  "E0 selects synth bank %u and hides the previous value", bank);
+        }
+        if (bank == 1) {
+            c.encoders[1] = 1;
+            tape_ui_update(&ui, &c, 101);
+            c.encoders[1] = 0;
+            CHECK(tp.synth_drive == 77 && !ui.synth_value_active,
+                  "E1 is unused on the four-control bank");
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            c.encoders[i + offset] = 1;
+            tape_ui_update(&ui, &c, bank * 100 + i + 2);
+            c.encoders[i + offset] = 0;
+            CHECK(ui.synth_value_active && ui.synth_value_bank == bank &&
+                  ui.synth_value_index == i,
+                  "bank %u E%u shows parameter %u", bank, i + offset, i);
+        }
+    }
+    CHECK(tp.synth_ratio == 2 && tp.synth_flux == 75 && tp.synth_detune == 55 &&
+          tp.synth_attack == 30 && tp.synth_release == 56,
+          "oscillator E1-E5 edit ratio through release in order");
+    CHECK(tp.synth_drive == 81 && tp.synth_lag == 127 && tp.synth_tone == 45 &&
+          tp.synth_resonance == 60, "magnetic core E2-E5 edit all four parameters in order");
+    CHECK(tp.synth_gap == 62 && tp.synth_feedback == 93 && tp.synth_capstan_drag &&
+          tp.synth_reverb == 4 && tp.synth_shimmer == 4,
+          "head E1-E5 edit gap through shimmer in order");
+    CHECK(tp.synth_flux_env == 4 && tp.synth_flux_decay == 67 && tp.synth_filter_env == 4 &&
+          tp.synth_filter_decay == 67 && tp.synth_core_balance == 132,
+          "motion E1-E5 edit envelopes through balance in order");
+
+    c.encoders[0] = 10;
+    tape_ui_update(&ui, &c, 500);
+    CHECK(ui.synth_bank == 3 && !ui.synth_value_active, "E0 clamps at the last bank");
+    c.encoders[0] = -10;
+    tape_ui_update(&ui, &c, 501);
+    CHECK(ui.synth_bank == 0 && tp.synth_ratio == 2, "E0 clamps at the first bank without editing ratio");
+}
+
 static void test_bias_synth(void)
 {
     fresh(5);
@@ -873,21 +1179,22 @@ static void test_bias_synth(void)
     struct tape_controls c = {0};
     int32_t out[B * 2];
     tape_ui_init(&ui, &tp);
-    c.buttons = 1U << BTN_ENV;
+    c.buttons = 1U << BTN_ARP;
     tape_ui_update(&ui, &c, 0);
-    CHECK(ui.page == PAGE_SYNTH && (tape_ui_leds(&ui) & (1U << BTN_ENV)),
-          "ENV opens bias synth");
+    CHECK(ui.page == PAGE_SYNTH && (tape_ui_leds(&ui) & (1U << BTN_ARP)),
+          "ARP opens bias synth");
     c.buttons = 0;
-    c.encoders[0] = 2; c.encoders[1] = 3; c.encoders[2] = 4;
+    c.encoders[1] = 2; c.encoders[2] = 3; c.encoders[3] = 4;
     tape_ui_update(&ui, &c, 1);
-    c.encoders[0] = c.encoders[1] = c.encoders[2] = 0;
+    memset(c.encoders, 0, sizeof c.encoders);
     CHECK(tp.synth_ratio == 3 && tp.synth_flux == 83 && tp.synth_detune == 67,
           "synth oscillator bank adjusts ratio, flux and detune");
-    c.encoders[5] = 1; c.encoders[0] = 2; c.encoders[1] = 3; c.encoders[2] = 4;
+    c.encoders[0] = 1; c.encoders[2] = 2; c.encoders[3] = 3; c.encoders[4] = 4;
     tape_ui_update(&ui, &c, 1);
     CHECK(ui.synth_bank == 1 && tp.synth_drive == 85 && tp.synth_lag == 135 && tp.synth_tone == 57,
           "synth magnetic bank adjusts drive, lag and cutoff");
-    c.encoders[5] = 1; c.encoders[0] = 2; c.encoders[1] = 3; c.encoders[2] = 0;
+    memset(c.encoders, 0, sizeof c.encoders);
+    c.encoders[0] = 1; c.encoders[1] = 2; c.encoders[2] = 3;
     tape_ui_update(&ui, &c, 1);
     CHECK(ui.synth_bank == 2 && tp.synth_gap == 66 && tp.synth_feedback == 101,
           "synth feedback bank adjusts gap and feedback");
@@ -980,7 +1287,7 @@ static void test_bias_synth(void)
     fresh(5);
     tape_ui_init(&ui, &tp);
     memset(&c, 0, sizeof c);
-    c.buttons = 1U << BTN_ENV; tape_ui_update(&ui, &c, 10);
+    c.buttons = 1U << BTN_ARP; tape_ui_update(&ui, &c, 10);
     c.buttons = 0; tape_ui_update(&ui, &c, 11);
     ui.transport = TAPE_PLAY; tp.rec = 1;
     tp.speed_q16 = tp.base_speed = 65536;
@@ -1011,7 +1318,7 @@ static void test_synth_live_edits(void)
             struct tape_ui ui;
             struct tape_controls c = {0};
             tape_ui_init(&ui, &tp);
-            c.buttons = 1U << BTN_ENV; tape_ui_update(&ui, &c, 1);
+            c.buttons = 1U << BTN_ARP; tape_ui_update(&ui, &c, 1);
             c.buttons = 0;
             if (recording) {
                 ui.transport = TAPE_PLAY;
@@ -1023,8 +1330,8 @@ static void test_synth_live_edits(void)
             CHECK(run(0.15) > 100, "synth is audible with recording %s",
                   recording ? "on" : "off and transport stopped");
             if (edited) {
-                c.encoders[0] = 3;
-                c.encoders[1] = 30;
+                c.encoders[1] = 3;
+                c.encoders[2] = 30;
             }
             tape_ui_update(&ui, &c, 3);
             tape_render(&tp, out);
@@ -1053,12 +1360,12 @@ static void test_synth_motion_live_edits(void)
             struct tape_ui ui;
             struct tape_controls c = {0};
             tape_ui_init(&ui, &tp);
-            c.buttons = 1U << BTN_ENV;
+            c.buttons = 1U << BTN_ARP;
             tape_ui_update(&ui, &c, 1);
             c.buttons = 0;
-            c.encoders[5] = 3;
+            c.encoders[0] = 3;
             tape_ui_update(&ui, &c, 2);
-            c.encoders[5] = 0;
+            c.encoders[0] = 0;
             tp.synth_feedback = 0;
             if (control == 1) tp.synth_flux_env = 100;
             if (control == 3) tp.synth_filter_env = 100;
@@ -1068,7 +1375,7 @@ static void test_synth_motion_live_edits(void)
             c.keys = 1U << 5;
             tape_ui_update(&ui, &c, 3);
             run(1.3);
-            if (edited) c.encoders[control] = control == 1 || control == 3 ? 40 : 20;
+            if (edited) c.encoders[control + 1] = control == 1 || control == 3 ? 40 : 20;
             tape_ui_update(&ui, &c, 4);
             tape_render(&tp, out);
             if (!edited) memcpy(baseline, out, sizeof baseline);
@@ -1077,14 +1384,14 @@ static void test_synth_motion_live_edits(void)
                 for (unsigned i = 0; i < B; ++i)
                     difference += fabs((out[2 * i] - baseline[2 * i]) / 256.0);
                 CHECK(difference / B > 20, "motion E%u audibly affects an already sustained note (%.1f)",
-                      control, difference / B);
+                      control + 1, difference / B);
             }
             if (control < 4) {
                 run(4.1);
                 tape_render(&tp, out);
                 if (!edited) memcpy(settled, out, sizeof settled);
                 else CHECK(!memcmp(settled, out, sizeof settled),
-                           "motion E%u envelope returns to the base sound", control);
+                           "motion E%u envelope returns to the base sound", control + 1);
             }
             memset(c.encoders, 0, sizeof c.encoders);
             c.keys = 0;
@@ -1094,7 +1401,7 @@ static void test_synth_motion_live_edits(void)
                   tp.hit[0].synth.filter_env == (control == 3 ? 100 : 0) &&
                   tp.hit[0].synth.flux_decay == 63 && tp.hit[0].synth.filter_decay == 63 &&
                   tp.hit[0].synth.core_balance == 128,
-                  "motion E%u live edit leaves the recorded key-down patch unchanged", control);
+                  "motion E%u live edit leaves the recorded key-down patch unchanged", control + 1);
         }
     }
     for (unsigned control = 1; control <= 3; control += 2) {
@@ -1103,18 +1410,18 @@ static void test_synth_motion_live_edits(void)
             struct tape_ui ui;
             struct tape_controls c = {0};
             tape_ui_init(&ui, &tp);
-            c.buttons = 1U << BTN_ENV;
+            c.buttons = 1U << BTN_ARP;
             tape_ui_update(&ui, &c, 1);
-            c.buttons = 0; c.encoders[5] = 3; c.keys = 1U << 5;
+            c.buttons = 0; c.encoders[0] = 3; c.keys = 1U << 5;
             tape_ui_update(&ui, &c, 2);
-            c.encoders[5] = 0;
+            c.encoders[0] = 0;
             run(0.1);
-            if (edited) c.encoders[control] = 40;
+            if (edited) c.encoders[control + 1] = 40;
             tape_ui_update(&ui, &c, 3);
             tape_render(&tp, out);
             if (!edited) memcpy(baseline, out, sizeof baseline);
             else CHECK(!memcmp(baseline, out, sizeof baseline),
-                       "motion E%u decay alone does not modulate a zero amount", control);
+                       "motion E%u decay alone does not modulate a zero amount", control + 1);
         }
     }
 }
@@ -1137,26 +1444,26 @@ static void test_synth_edit_smoothing(void)
             tp.synth_flux_env = 80;
             tp.synth_filter_env = 80;
             tp.synth_shimmer = 80;
-            c.buttons = 1U << BTN_ENV;
+            c.buttons = 1U << BTN_ARP;
             tape_ui_update(&ui, &c, 1);
             c.buttons = 0;
-            c.encoders[5] = (int16_t)edits[e].bank;
+            c.encoders[0] = (int16_t)edits[e].bank;
             c.keys = 1U << 5;
             tape_ui_update(&ui, &c, 2);
-            c.encoders[5] = 0;
+            c.encoders[0] = 0;
             run(0.2);
             if (edits[e].bank == 0 && edits[e].control == 4) {
                 c.keys = 0;
                 tape_ui_update(&ui, &c, 3);
                 run(0.1);
             }
-            if (changed) c.encoders[edits[e].control] = (int16_t)edits[e].delta;
+            if (changed) c.encoders[edits[e].control + (edits[e].bank == 1 ? 2 : 1)] = (int16_t)edits[e].delta;
             tape_ui_update(&ui, &c, 4);
             tape_render(&tp, out);
             if (!changed) memcpy(baseline, out, sizeof baseline);
             else CHECK(out[0] == baseline[0] && out[1] == baseline[1],
                        "synth bank %u E%u starts an edit without a waveform jump",
-                       edits[e].bank, edits[e].control);
+                       edits[e].bank, edits[e].control + (edits[e].bank == 1 ? 2 : 1));
         }
     }
 
@@ -1202,9 +1509,9 @@ static void test_synth_edit_smoothing(void)
     unsigned pre = tp.hall.pre_p;
     tp.synth_reverb = 255;
     tape_render(&tp, out);
-    CHECK(tp.hall.pre[pre] == 0 &&
-          tp.hall.pre[(pre + B - 1) % TAPE_PREDELAY_FRAMES] != 0,
-          "synth reverb send ramps into the hall");
+    CHECK(tp.hall.pre_p != pre &&
+          tp.hall.pre[(tp.hall.pre_p + TAPE_PREDELAY_FRAMES - 1) % TAPE_PREDELAY_FRAMES] != 0,
+          "synth reverb send reaches the hall");
 }
 
 /* Retriggering a sounding key must not cut it off: output stays continuous. */
@@ -1236,6 +1543,43 @@ static void test_synth_retrigger_smooth(void)
     CHECK(worst < (1 << 21), "alternating adjacent keys have no hard cut, step %d", worst);
 }
 
+static void test_synth_retrigger_reuse(void)
+{
+    int32_t out[B * 2];
+    fresh(5);
+    tp.synth_keys = 1U << 5;
+    tape_render(&tp, out);
+    for (unsigned block = 0; block < TAPE_RATE / (2U * B); ++block) tape_render(&tp, out);
+    tp.synth_keys = 0;
+    tape_render(&tp, out);
+    tp.synth_keys = 1U << 5;
+    tape_render(&tp, out);
+    CHECK(tp.synth_voice[5].active && tp.synth_voice[5].note == 5 &&
+          tp.synth_tail[0].active && tp.synth_tail[0].retrigger_fade_frames == 4U * B,
+          "same-pitch retrigger restarts the note with only a short transition tail");
+    for (unsigned block = 0; block < 5; ++block) tape_render(&tp, out);
+    CHECK(!tp.synth_tail[0].active, "same-pitch transition tail expires quickly");
+
+    fresh(5);
+    tp.synth_voice[5].active = 1;
+    tp.synth_voice[5].note = 5;
+    tp.synth_voice[5].age = 1000;
+    for (unsigned i = 0; i < TAPE_SYNTH_TAILS; ++i) {
+        tp.synth_tail[i].active = 1;
+        tp.synth_tail[i].releasing = 1;
+        tp.synth_tail[i].note = (uint8_t)(10 + i);
+        tp.synth_tail[i].age = 10000;
+        tp.synth_tail[i].release_age = 1000 + i * 1000;
+    }
+    tp.synth_tail_next = 1;
+    tp.synth_octave = 1;
+    tp.synth_keys = 1U << 5;
+    tape_render(&tp, out);
+    CHECK(tp.synth_voice[5].note == 17 && tp.synth_tail[0].note == 5 &&
+          tp.synth_tail[1].note == 11,
+          "full tail pool reuses the oldest release before newer tails");
+}
+
 static void test_instrument_selection(void)
 {
     fresh(5);
@@ -1243,8 +1587,8 @@ static void test_instrument_selection(void)
     struct tape_controls c = {0};
     int32_t out[B * 2];
     tape_ui_init(&ui, &tp);
-    c.buttons = 1U << BTN_ENV; tape_ui_update(&ui, &c, 1);
-    CHECK(ui.synth_selected && (tape_ui_leds(&ui) & (1U << BTN_LFO)), "ENV selects synth");
+    c.buttons = 1U << BTN_ARP; tape_ui_update(&ui, &c, 1);
+    CHECK(ui.synth_selected && (tape_ui_leds(&ui) & (1U << BTN_LFO)), "ARP selects synth");
     c.buttons = 0; tape_ui_update(&ui, &c, 2);
     c.buttons = 1U << BTN_HOME; tape_ui_update(&ui, &c, 3);
     c.buttons = 0; c.keys = 1U << 10; tape_ui_update(&ui, &c, 4);
@@ -1260,14 +1604,15 @@ static void test_instrument_selection(void)
     c.keys = 0; tape_ui_update(&ui, &c, 8);
     c.buttons = 1U << BTN_LFO; tape_ui_update(&ui, &c, 9);
     c.buttons = 0; tape_ui_update(&ui, &c, 10);
-    c.buttons = 1U << BTN_ARP; c.keys = 1U << 26; tape_ui_update(&ui, &c, 11);
+    c.buttons = 1U << BTN_SEL; c.keys = 1U << 26; tape_ui_update(&ui, &c, 11);
     CHECK(ui.synth_selected && !tp.synth_keys && tp.key_active,
           "shuttle keys override but do not change selected instrument");
     c.buttons = 1U << BTN_HOME; c.keys = 0; tape_ui_update(&ui, &c, 12);
-    c.buttons = 1U << BTN_SCL; c.keys = 1U; tape_ui_update(&ui, &c, 13);
-    CHECK(!tp.synth_keys && tp.scrub_pad == 1, "SCL retains pad scrubbing while synth is selected");
+    c.buttons = 1U << BTN_EDIT; c.keys = 1U; tape_ui_update(&ui, &c, 13);
+    CHECK(ui.page == PAGE_SCRUB && !tp.synth_keys && tp.scrub_pad == 1,
+          "scrub screen uses pads while synth remains selected");
 
-    c.buttons = 0; c.keys = 0; tape_ui_update(&ui, &c, 14);
+    c.buttons = 1U << BTN_HOME; c.keys = 0; tape_ui_update(&ui, &c, 14);
     c.buttons = 1U << BTN_OCT_UP; tape_ui_update(&ui, &c, 15);
     CHECK(ui.synth_selected && tp.synth_octave == 1 && tp.motion != TAPE_FF,
           "OCT UP shifts the synth up while synth is selected");
@@ -1286,9 +1631,9 @@ static void test_instrument_selection(void)
     tape_render(&tp, out);
     CHECK(tp.synth_voice[3].active && tp.synth_voice[3].note == 15, "synth key sounds an octave higher");
     c.keys = 0; tape_ui_update(&ui, &c, 26); tape_render(&tp, out);
-    c.buttons = 1U << BTN_ARP; tape_ui_update(&ui, &c, 27);
+    c.buttons = 1U << BTN_SEL; tape_ui_update(&ui, &c, 27);
     CHECK(tp.motion != TAPE_FF && tp.synth_octave == 1, "shuttle page leaves OCT for transport");
-    c.buttons = (1U << BTN_ARP) | (1U << BTN_OCT_UP); tape_ui_update(&ui, &c, 28);
+    c.buttons = (1U << BTN_SEL) | (1U << BTN_OCT_UP); tape_ui_update(&ui, &c, 28);
     CHECK(tp.motion == TAPE_FF && tp.synth_octave == 1, "OCT UP is fast forward on the shuttle page");
 }
 
@@ -1379,16 +1724,16 @@ static void test_capstan_drag(void)
     struct tape_ui ui;
     struct tape_controls c = {0};
     tape_ui_init(&ui, &tp);
-    c.buttons = 1U << BTN_ENV;
-    c.encoders[5] = 2;
+    c.buttons = 1U << BTN_ARP;
+    c.encoders[0] = 2;
     tape_ui_update(&ui, &c, 1);
     CHECK(!tp.synth_capstan_drag && ui.synth_bank == 2, "capstan starts off on head bank");
-    c.buttons = 0; c.encoders[5] = 0; c.encoders[2] = 1;
+    c.buttons = 0; c.encoders[0] = 0; c.encoders[3] = 1;
     tape_ui_update(&ui, &c, 2);
-    CHECK(tp.synth_capstan_drag, "head E2 enables capstan");
-    c.encoders[2] = -1;
+    CHECK(tp.synth_capstan_drag, "head E3 enables capstan");
+    c.encoders[3] = -1;
     tape_ui_update(&ui, &c, 3);
-    CHECK(!tp.synth_capstan_drag, "head E2 disables capstan in either direction");
+    CHECK(!tp.synth_capstan_drag, "head E3 disables capstan in either direction");
 
     for (unsigned held = 3; held <= 9; ++held) {
         fresh(5);
@@ -1422,6 +1767,21 @@ static void test_capstan_drag(void)
                   "two keys immediately restore normal speed without phase reset");
         }
     }
+
+    fresh(5);
+    tp.synth_keys = 15;
+    other = tp;
+    other.synth_feedback = 0;
+    int audible_four = 0;
+    for (unsigned block = 0; block < 16; ++block) {
+        tape_render(&tp, out);
+        tape_render(&other, reference);
+        if (block >= 10)
+            CHECK(memcmp(out, reference, sizeof out) == 0,
+                  "four overlapping live voices bypass feedback to preserve polyphony");
+        for (unsigned i = 0; i < B * 2; ++i) audible_four |= out[i] != 0;
+    }
+    CHECK(audible_four, "four overlapping synth keys continue to sound");
 
     fresh(5);
     tp.synth_keys = 127;
@@ -1507,120 +1867,183 @@ static void banded_paint_matches(const struct tape_ui *ui)
 {
     static uint16_t full[240 * 240], part[240 * 16];
     tape_ui_paint(ui, 0, 240, full);
-    int same = 1;
-    for (unsigned y0 = 0; y0 < 240; y0 += 16) {
-        tape_ui_paint(ui, y0, 16, part);
-        if (memcmp(part, full + y0 * 240, sizeof part)) same = 0;
+    for (unsigned rows = 8; rows <= 16; rows *= 2) {
+        int same = 1;
+        for (unsigned y0 = 0; y0 < 240; y0 += rows) {
+            tape_ui_paint(ui, y0, rows, part);
+            if (memcmp(part, full + y0 * 240, rows * 240 * sizeof *part)) same = 0;
+        }
+        CHECK(same, "%u-row bands match a full-frame paint", rows);
     }
-    CHECK(same, "16-row bands match a full-frame paint");
 }
 
 static void test_bias_knob_render(void)
 {
-    fresh(5);
     static struct tape_ui ui;
-    static uint16_t px[240 * 240];
+    static uint16_t px[240 * 240], before[240 * 240];
+    static const unsigned dial_x[2][5] = {
+        { 43, 122, 197, 122, 197 },
+        { 10, 82, 157, 82, 157 }
+    };
+    static const unsigned dial_y[5] = { 187, 102, 102, 187, 187 };
+    struct tape_controls c = {0};
+    for (unsigned bank = 0; bank < 4; ++bank) {
+        fresh(5);
+        tape_ui_init(&ui, &tp);
+        ui.page = PAGE_SYNTH;
+        ui.synth_bank = (uint8_t)bank;
+        tape_ui_paint(&ui, 0, 240, px);
+        banded_paint_matches(&ui);
+        for (unsigned i = 0; i < 5; ++i) {
+            unsigned pixels = 0;
+            unsigned x0 = bank == 1 && i == 0 ? 0 : dial_x[bank == 1][i] - 32;
+            unsigned x1 = bank == 1 && i == 0 ? 40 : dial_x[bank == 1][i] + 32;
+            for (unsigned y = dial_y[i] - 32; y < dial_y[i] + 32; ++y)
+                for (unsigned x = x0; x < x1; ++x)
+                    if (px[y * 240 + x] != 0) ++pixels;
+            CHECK(bank == 1 && i == 0 ? pixels == 0 : pixels > 50,
+                  "bank %u E%u control is in its panel position", bank, i + 1);
+        }
+        for (unsigned i = bank == 1 ? 1U : 0U; i < 5; ++i) {
+            tape_ui_paint(&ui, 0, 240, before);
+            c.encoders[i + 1] = (bank == 0 && i == 0) || (bank == 2 && i == 2) ? 1 : 16;
+            tape_ui_update(&ui, &c, 100 + i);
+            c.encoders[i + 1] = 0;
+            tape_ui_paint(&ui, 0, 240, px);
+            for (unsigned j = 0; j < 5; ++j) {
+                unsigned changed = 0;
+                unsigned x0 = bank == 1 && j == 0 ? 0 : dial_x[bank == 1][j] - 32;
+                unsigned x1 = bank == 1 && j == 0 ? 40 : dial_x[bank == 1][j] + 32;
+                for (unsigned y = dial_y[j] - 32; y < dial_y[j] + 32; ++y)
+                    for (unsigned x = x0; x < x1; ++x)
+                        if (before[y * 240 + x] != px[y * 240 + x]) ++changed;
+                CHECK(j == i ? changed > 0 : changed == 0,
+                      "bank %u E%u changes only its own control at position %u", bank, i + 1, j + 1);
+            }
+        }
+    }
+
+    fresh(5);
     tape_ui_init(&ui, &tp);
     ui.page = PAGE_SYNTH;
     tape_ui_paint(&ui, 0, 240, px);
-    unsigned idle_knob_pixels = 0, parameter_pixels = 0;
-    for (unsigned y = 74; y < 121; ++y)
-        for (unsigned x = 128; x < 240; ++x)
-            if (px[y * 240 + x] != 0) ++idle_knob_pixels;
-    for (unsigned y = 52; y < 128; ++y)
-        for (unsigned x = 6; x < 124; ++x)
-            if (px[y * 240 + x] == 0xef5d) ++parameter_pixels;
-    CHECK(idle_knob_pixels == 0 && parameter_pixels > 0,
-          "BIAS HEAD idles on the parameter text view");
-
-    struct tape_controls c = {0};
-    c.encoders[1] = 1;
+    unsigned small_pixels = 0, large_pixels = 0;
+    for (unsigned y = 155; y < 215; ++y) {
+        for (unsigned x = 10; x < 75; ++x)
+            if (px[y * 240 + x] != 0) ++small_pixels;
+        for (unsigned x = 90; x < 155; ++x)
+            if (px[y * 240 + x] != 0) ++large_pixels;
+    }
+    CHECK(small_pixels > 0 && small_pixels * 2 < large_pixels,
+          "five-control banks use a smaller bottom-left E1 dial");
+    c.encoders[3] = 1;
     tape_ui_update(&ui, &c, 100);
     tape_ui_paint(&ui, 0, 240, px);
-    static const unsigned dial_x[5] = { 40, 82, 121, 160, 202 };
-    static const unsigned dial_grid_x[5] = { 13, 27, 40, 53, 67 };
-    unsigned dial_count = 0, popup_pixels = 0, param_title_pixels = 0;
+    unsigned popup_pixels = 0, param_title_pixels = 0, prefix_pixels = 0;
     unsigned lime_pixels = 0, track_pixels = 0, rim_pixels = 0, cap_pixels = 0;
-    unsigned needle_pixels = 0, partial_macroblocks = 0, edge_pixels = 0;
-    for (unsigned i = 0; i < 5; ++i) {
-        unsigned dial_pixels = 0;
-        for (unsigned y = 66; y < 121; ++y)
-            for (unsigned x = dial_x[i] - 20; x < dial_x[i] + 20; ++x)
-                if (px[y * 240 + x] != 0) ++dial_pixels;
-        if (dial_pixels > 100) ++dial_count;
+    unsigned needle_pixels = 0, partial_macroblocks = 0;
+    for (unsigned row = 0; row < 2; ++row) {
+        unsigned start_y = row ? 160 : 75;
+        for (unsigned y = start_y; y < start_y + 55; y += 5)
+            for (unsigned x = 75; x < 240; x += 5) {
+                uint16_t color = px[y * 240 + x];
+                if (color == 0xb78a) ++lime_pixels;
+                if (color == 0x3186) ++track_pixels;
+                if (color == 0xb4d8) ++rim_pixels;
+                if (color == 0x18c3) ++cap_pixels;
+                if (color == 0xffff) ++needle_pixels;
+                for (unsigned dy = 0; dy < 5; ++dy)
+                    for (unsigned dx = 0; dx < 5; ++dx)
+                        if (px[(y + dy) * 240 + x + dx] != color) ++partial_macroblocks;
+            }
     }
-    for (unsigned y = 66; y < 121; ++y)
-        for (unsigned x = 0; x < 240; ++x) {
-            uint16_t color = px[y * 240 + x];
-            if (color == 0xb78a) ++lime_pixels;
-            if (color == 0x3186) ++track_pixels;
-            if (color == 0xb4d8) ++rim_pixels;
-            if (color == 0x18c3) ++cap_pixels;
-            if (color == 0xffff) ++needle_pixels;
-        }
-    for (unsigned y = 66; y < 120; y += 3)
-        for (unsigned x = 0; x < 240; x += 3) {
-            uint16_t color = px[y * 240 + x];
-            for (unsigned dy = 0; dy < 3; ++dy)
-                for (unsigned dx = 0; dx < 3; ++dx)
-                    if (px[(y + dy) * 240 + x + dx] != color) ++partial_macroblocks;
-        }
-    for (unsigned y = 66; y < 121; ++y)
-        for (unsigned x = 0; x < 12; ++x)
-            if (px[y * 240 + x] != 0 || px[y * 240 + 228U + x] != 0) ++edge_pixels;
-    unsigned gap_pixels = 0;
-    for (unsigned i = 0; i < 4; ++i)
-        for (unsigned gx = dial_grid_x[i] + 6U; gx < dial_grid_x[i + 1] - 5U; ++gx)
-            for (unsigned y = 96; y < 99; ++y)
-                for (unsigned x = gx * 3U; x < gx * 3U + 3U; ++x)
-                    if (px[y * 240 + x] != 0) ++gap_pixels;
-    for (unsigned y = 52; y < 77; ++y)
-        for (unsigned x = 6; x < 124; ++x)
-            if (px[y * 240 + x] == 0xef5d) ++param_title_pixels;
-    for (unsigned y = 188; y < 204; ++y)
-        for (unsigned x = 185; x < 240; ++x)
+    CHECK(lime_pixels && track_pixels && rim_pixels && cap_pixels && needle_pixels,
+          "knobs retain their active arc, track, rim, cap and pointer colors");
+    CHECK(partial_macroblocks == 0, "large knob graphics align to solid 5x5 macro-pixels");
+    for (unsigned y = 8; y < 15; ++y)
+        for (unsigned x = 180; x < 234; ++x)
+            if (px[y * 240 + x] != 0) {
+                if (x < 198) ++prefix_pixels;
+                else ++param_title_pixels;
+            }
+    for (unsigned y = 33; y < 40; ++y)
+        for (unsigned x = 150; x < 240; ++x)
             if (px[y * 240 + x] != 0) ++popup_pixels;
-    CHECK(dial_count == 5, "adjusting a synth encoder shows all five dials");
-    CHECK(lime_pixels, "chunky knob active arc uses lime");
-    CHECK(track_pixels, "chunky knob inactive arc uses gray");
-    CHECK(rim_pixels, "chunky knob cap uses a lavender rim");
-    CHECK(cap_pixels, "chunky knob cap uses a dark fill");
-    CHECK(needle_pixels, "chunky knob pointer uses white");
-    CHECK(partial_macroblocks == 0, "knob graphics align to solid 3x3 macro-pixels");
-    CHECK(edge_pixels == 0, "knob row keeps clear margins at both display edges");
-    CHECK(gap_pixels == 0, "knobs have clear gaps between adjacent outer rings");
-    CHECK(param_title_pixels == 0, "dial view replaces parameter text");
-    CHECK(popup_pixels > 0, "adjusting a synth encoder shows a large value popup");
+    CHECK(param_title_pixels > 0 && prefix_pixels == 0,
+          "top-right parameter name omits the encoder prefix");
+    CHECK(popup_pixels > 0, "adjusting a synth encoder shows a top-right value popup");
+    banded_paint_matches(&ui);
 
-    c.encoders[1] = 0;
+    c.encoders[3] = 0;
     tape_ui_update(&ui, &c, 2700);
     tape_ui_paint(&ui, 0, 240, px);
     popup_pixels = 0;
-    idle_knob_pixels = 0;
-    for (unsigned y = 188; y < 204; ++y)
-        for (unsigned x = 185; x < 240; ++x)
+    unsigned idle_knob_pixels = 0;
+    for (unsigned y = 8; y < 50; ++y)
+        for (unsigned x = 150; x < 240; ++x)
             if (px[y * 240 + x] != 0) ++popup_pixels;
-    for (unsigned y = 74; y < 121; ++y)
-        for (unsigned x = 128; x < 240; ++x)
+    for (unsigned y = 83; y < 123; ++y)
+        for (unsigned x = 173; x < 213; ++x)
             if (px[y * 240 + x] != 0) ++idle_knob_pixels;
-    CHECK(popup_pixels == 0 && idle_knob_pixels == 0,
-          "synth returns to the text view after its timeout");
+    CHECK(popup_pixels == 0 && idle_knob_pixels > 100,
+          "popup expires without hiding the knobs");
+
+    tp.synth_record_full = 1;
+    tape_ui_paint(&ui, 0, 240, px);
+    unsigned warning_pixels = 0;
+    for (unsigned y = 52; y < 59; ++y)
+        for (unsigned x = 12; x < 120; ++x)
+            if (px[y * 240 + x] != 0) ++warning_pixels;
+    CHECK(warning_pixels > 0, "recording-full warning remains visible above the knobs");
+    ui.synth_bank = 3;
+    ui.synth_value_active = 0;
+    tp.synth_flux_env = 123;
+    tape_ui_paint(&ui, 0, 240, before);
+    c.encoders[1] = 1;
+    tape_ui_update(&ui, &c, 2750);
+    c.encoders[1] = 0;
+    tape_ui_paint(&ui, 0, 240, px);
+    unsigned overlap_pixels = 0, large_value_pixels = 0;
+    for (unsigned y = 19; y < 40; ++y)
+        for (unsigned x = 0; x < 240; ++x)
+            if (before[y * 240 + x] != px[y * 240 + x]) {
+                if (x < 144) ++overlap_pixels;
+                else ++large_value_pixels;
+            }
+    CHECK(tp.synth_flux_env == 127 && large_value_pixels && !overlap_pixels,
+          "largest signed value fits to the right of the heading");
+    for (unsigned y = 52; y < 59; ++y)
+        for (unsigned x = 0; x < 240; ++x)
+            CHECK(before[y * 240 + x] == px[y * 240 + x],
+                  "enlarged popup leaves the warning unchanged");
+    ui.synth_bank = 1;
+    c.encoders[4] = 1;
+    tape_ui_update(&ui, &c, 2760);
+    c.encoders[4] = 0;
+    tape_ui_paint(&ui, 0, 240, px);
+    unsigned unit_pixels = 0;
+    for (unsigned y = 43; y < 50; ++y)
+        for (unsigned x = 200; x < 240; ++x)
+            if (px[y * 240 + x] != 0) ++unit_pixels;
+    CHECK(unit_pixels > 0, "unit fits below the enlarged value and above warnings");
+    banded_paint_matches(&ui);
+    tp.synth_record_full = 0;
 
     ui.synth_bank = 2;
-    c.encoders[4] = 1;
+    c.encoders[5] = 1;
     tape_ui_update(&ui, &c, 2800);
     tp.synth_capstan_drag = 0;
     tape_ui_paint(&ui, 0, 240, px);
-    unsigned e4_dial_pixels = 0;
-    for (unsigned y = 66; y < 121; ++y)
-        for (unsigned x = 182; x < 222; ++x)
-            if (px[y * 240 + x] != 0) ++e4_dial_pixels;
-    CHECK(e4_dial_pixels > 100, "BIAS HEAD draws the E4 shimmer dial");
-    uint16_t off = px[97 * 240 + 121];
+    unsigned e5_dial_pixels = 0;
+    for (unsigned y = 155; y < 195; ++y)
+        for (unsigned x = 173; x < 213; ++x)
+            if (px[y * 240 + x] != 0) ++e5_dial_pixels;
+    CHECK(e5_dial_pixels > 100, "BIAS HEAD draws the E5 shimmer dial");
+    uint16_t off = px[102 * 240 + 197];
     CHECK(off == 0x3186, "capstan OFF uses a flat inactive-color square");
     tp.synth_capstan_drag = 1;
     tape_ui_paint(&ui, 0, 240, px);
-    CHECK(off != px[97 * 240 + 121] && px[97 * 240 + 121] == 0xb78a,
+    CHECK(off != px[102 * 240 + 197] && px[102 * 240 + 197] == 0xb78a,
           "capstan ON uses a flat lime square");
 }
 
@@ -1723,8 +2146,16 @@ static void test_startup_screen(void)
           idle[184 * 240 + 181] != 0xbfe9, "wordmark m has three distinct stems");
     for (unsigned i = 0; i < 22; ++i) tape_ui_frame(&ui);
     tape_ui_paint(&ui, 0, 240, glitch);
+    CHECK(memcmp(idle, glitch, sizeof idle) == 0, "splash pacing ignores redundant frame calls");
+    tape_ui_update(&ui, &c, UINT32_MAX - 1000U + 352U);
+    tape_ui_frame(&ui);
+    tape_ui_paint(&ui, 0, 240, glitch);
     CHECK(memcmp(idle, glitch, sizeof idle) != 0, "startup logo animates");
     banded_paint_matches(&ui);
+    tape_ui_update(&ui, &c, UINT32_MAX - 1000U + 2112U);
+    tape_ui_frame(&ui);
+    tape_ui_paint(&ui, 0, 240, glitch);
+    CHECK(memcmp(idle, glitch, sizeof idle) != 0, "splash glitches again despite skipped display frames");
     tape_ui_update(&ui, &c, UINT32_MAX - 1000U + TAPE_SPLASH_MS - 1U);
     CHECK(ui.splash_active, "startup screen remains visible before timeout");
     tape_ui_update(&ui, &c, UINT32_MAX - 1000U + TAPE_SPLASH_MS);
@@ -1746,6 +2177,628 @@ static void test_startup_screen(void)
     CHECK(!ui.splash_active && tp.voice[0].active == 0, "keyboard key skips without triggering a pad");
 }
 
+static int paint_rows_differ(const uint16_t *a, const uint16_t *b, unsigned y, unsigned rows)
+{
+    return memcmp(a + y * 240, b + y * 240, rows * 240 * sizeof *a) != 0;
+}
+
+static void test_home_encoders(void)
+{
+    static uint16_t off[240 * 240], on[240 * 240];
+    struct tape_ui ui;
+    struct tape_controls controls = {0};
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    tape_ui_frame(&ui);
+    tape_ui_paint(&ui, 0, 240, off);
+    CHECK(off[202 * 240 + 12] == 0x738e && off[201 * 240 + 12] == 0 &&
+          off[201 * 240 + 48] == 0x2104, "FREAK label aligns with its unchanged bar");
+    unsigned off_grey = 0, off_green = 0;
+    for (unsigned y = 203; y < 223; ++y)
+        for (unsigned x = 203; x < 223; ++x) {
+            off_grey += off[y * 240 + x] == 0x3186;
+            off_green += off[y * 240 + x] == 0xb78a;
+        }
+    CHECK(off_grey == 400 && !off_green, "HOME BPM toggle is grey when the beat grid is off");
+    unsigned old_labels = 0, bpm_pixels = 0;
+    for (unsigned y = 231; y < 238; ++y) {
+        for (unsigned x = 6; x < 192; ++x) old_labels += off[y * 240 + x] == 0x738e;
+        for (unsigned x = 192; x < 234; ++x) bpm_pixels += off[y * 240 + x] == 0x738e;
+    }
+    CHECK(!old_labels && bpm_pixels, "HOME shows only the BPM label beneath the toggle");
+    tape_set_seconds(&tp, 9);
+    tape_ui_paint(&ui, 0, 240, on);
+    CHECK(paint_rows_differ(off, on, 140, 14) && !paint_rows_differ(off, on, 218, 14),
+          "loop length appears above the play bar, not in the HOME title");
+    tape_set_seconds(&tp, 5);
+    ui.synth_selected = 1;
+    tape_ui_paint(&ui, 0, 240, on);
+    CHECK(paint_rows_differ(off, on, 218, 14), "HOME title still indicates pads or synth");
+    ui.synth_selected = 0;
+    banded_paint_matches(&ui);
+
+    controls.encoders[2] = 1;
+    tape_ui_update(&ui, &controls, 10);
+    controls.encoders[2] = 0;
+    tape_ui_paint(&ui, 0, 240, on);
+    unsigned on_green = 0;
+    for (unsigned y = 203; y < 223; ++y)
+        for (unsigned x = 203; x < 223; ++x)
+            on_green += on[y * 240 + x] == 0xb78a;
+    CHECK(ui.beat_grid && tp.grain_ms == 250 && on_green == 400 && on[171 * 240 + 34] == 0xffff,
+          "HOME E2 enables the beat grid and turns its toggle green");
+    banded_paint_matches(&ui);
+    controls.encoders[2] = -1;
+    tape_ui_update(&ui, &controls, 11);
+    controls.encoders[2] = 0;
+    CHECK(!ui.beat_grid, "HOME E2 disables the beat grid in either direction");
+
+    controls.encoders[0] = 2;
+    controls.encoders[1] = 10;
+    controls.encoders[3] = 1;
+    controls.encoders[6] = 1;
+    tape_ui_update(&ui, &controls, 12);
+    controls.encoders[0] = controls.encoders[1] = controls.encoders[3] = controls.encoders[6] = 0;
+    CHECK(tape_seconds(&tp) == 7 && ui.bpm == 130 && tp.grain_ms == 275 && tp.freak == 16,
+          "HOME E0 length, E1 tempo, E3 micro-loop preset and E6 freak operate independently");
+    tape_ui_paint(&ui, 0, 240, on);
+    unsigned bpm_changed = 0;
+    for (unsigned y = 231; y < 238; ++y)
+        for (unsigned x = 192; x < 234; ++x)
+            bpm_changed += off[y * 240 + x] != on[y * 240 + x];
+    CHECK(bpm_changed, "HOME BPM label updates when the tempo changes");
+    controls.encoders[4] = controls.encoders[5] = 1;
+    tape_ui_update(&ui, &controls, 13);
+    controls.encoders[4] = controls.encoders[5] = 0;
+    CHECK(tape_seconds(&tp) == 7 && ui.bpm == 130 && tp.grain_ms == 275 &&
+          tp.freak == 16 && !ui.beat_grid, "HOME E4 and E5 are currently unused");
+
+    controls.buttons = 1U << BTN_SEQ;
+    tape_ui_update(&ui, &controls, 14);
+    controls.buttons = 0;
+    controls.encoders[1] = 1;
+    controls.encoders[2] = 1;
+    controls.encoders[3] = 1;
+    tape_ui_update(&ui, &controls, 15);
+    CHECK(tp.grain_enabled && tp.grain_seek_ticks == 1 && tp.grain_ms == 300 &&
+          tp.grain_frozen && !ui.beat_grid && ui.bpm == 130,
+          "active micro-loop retains E1 move, E2 size and E3 hold");
+    banded_paint_matches(&ui);
+}
+
+static void test_cassette_page_titles(void)
+{
+    static uint16_t pixels[240 * 240];
+    static const unsigned pages[] = { PAGE_TAPE, PAGE_SHUTTLE, PAGE_TAPEFX };
+    static const unsigned first_pixel_x[] = { 6, 8, 6 };
+    struct tape_ui ui;
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    tp.tape_fx_enabled = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        ui.page = (uint8_t)pages[i];
+        tape_ui_paint(&ui, 0, 240, pixels);
+        unsigned x = first_pixel_x[i];
+        CHECK(pixels[218 * 240 + x] == 0xbf6c && pixels[217 * 240 + x] != 0xbf6c,
+              "cassette page %u title starts at the shared position", pages[i]);
+        banded_paint_matches(&ui);
+    }
+
+    ui.page = PAGE_SHUTTLE;
+    ui.shuttle_key = TAPE_SHUTTLE_CENTER;
+    for (unsigned enabled = 0; enabled < 2; ++enabled) {
+        tp.grain_enabled = (uint8_t)enabled;
+        tape_ui_paint(&ui, 0, 240, pixels);
+        unsigned grey = 0;
+        for (unsigned y = 232; y < 240; ++y)
+            for (unsigned x = 0; x < 240; ++x)
+                grey += pixels[y * 240 + x] == 0x738e;
+        CHECK(!grey && pixels[218 * 240 + 8] == 0xbf6c,
+              "shuttle title remains aligned without instructions in mode %u", enabled);
+        banded_paint_matches(&ui);
+    }
+    ui.page = PAGE_TAPEFX;
+    ui.tape_fx_notice = 1;
+    tp.tape_fx_enabled = 1;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[218 * 240 + 6] == 0xbf6c && pixels[225 * 240 + 171] == 0xb78a,
+          "enabled tape effects notice keeps the aligned title and green toggle");
+    banded_paint_matches(&ui);
+}
+
+static void test_shuttle_slider(void)
+{
+    static uint16_t pixels[240 * 240];
+    struct tape_ui ui;
+    struct tape_controls controls = {0};
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    controls.buttons = 1U << BTN_SEL;
+    tape_ui_update(&ui, &controls, 1);
+    controls.buttons = 0;
+    tape_ui_update(&ui, &controls, 2);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[201 * 240 + 116] == 0xbf6c && pixels[201 * 240 + 12] == 0,
+          "shuttle slider rests in the centre");
+
+    controls.keys = 1U;
+    tape_ui_update(&ui, &controls, 3);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[201 * 240 + 12] == 0xbf6c && pixels[201 * 240 + 116] == 0 &&
+          tp.key_active && tp.key_speed_q16 == tape_shuttle_speed(0),
+          "shuttle slider follows the lowest key without changing its speed");
+    banded_paint_matches(&ui);
+
+    controls.keys |= 1U << 26;
+    tape_ui_update(&ui, &controls, 4);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[201 * 240 + 220] == 0xbf6c && pixels[201 * 240 + 12] == 0 &&
+          tp.key_speed_q16 == tape_shuttle_speed(26),
+          "shuttle slider follows the newest held key");
+    controls.keys = 1U;
+    tape_ui_update(&ui, &controls, 5);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[201 * 240 + 12] == 0xbf6c && pixels[201 * 240 + 220] == 0,
+          "shuttle slider follows the remaining held key");
+    controls.keys = 0;
+    tape_ui_update(&ui, &controls, 6);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[201 * 240 + 116] == 0xbf6c && pixels[201 * 240 + 12] == 0 && !tp.key_active,
+          "releasing all shuttle keys returns the slider to the centre");
+    banded_paint_matches(&ui);
+
+    controls.keys = 1U << TAPE_SHUTTLE_CENTER;
+    tape_ui_update(&ui, &controls, 7);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[201 * 240 + 116] == 0xbf6c && tp.key_active && tp.key_speed_q16 == 65536,
+          "centre key keeps the slider centred at normal play speed");
+}
+
+static void test_slot_notices(void)
+{
+    static uint16_t idle[240 * 240], pixels[240 * 240];
+    int32_t audio[B * 2];
+    struct tape_ui ui;
+    struct tape_controls controls = {0};
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    controls.buttons = 1U << BTN_SAVE;
+    tape_ui_update(&ui, &controls, 10);
+    controls.buttons = 0;
+    tape_ui_update(&ui, &controls, 11);
+    CHECK(ui.page == PAGE_SAVE && !ui.slot_notice, "opening cassette list has no operation notice");
+    controls.encoders[0] = 2;
+    tape_ui_update(&ui, &controls, 20);
+    controls.encoders[0] = 0;
+    tape_ui_paint(&ui, 0, 240, idle);
+    controls.buttons = 1U << BTN_SAVE;
+    tape_ui_update(&ui, &controls, 100);
+    controls.buttons = 0;
+    tape_ui_update(&ui, &controls, 110);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(ui.slot_notice && ui.slot_notice_index == 2 && pixels[60 * 240 + 86] == 0xbf6c,
+          "saving shows green SAVING centered on the selected cassette");
+    CHECK(!paint_rows_differ(idle, pixels, 24, 36) && !paint_rows_differ(idle, pixels, 78, 141),
+          "saving changes only its own cassette row");
+    banded_paint_matches(&ui);
+    tape_render(&tp, audio);
+    CHECK(tape_slot_get(&tp, 2)->valid, "save still completes while its notice is shown");
+    controls.encoders[0] = 2;
+    tape_ui_update(&ui, &controls, 120);
+    controls.encoders[0] = 0;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(ui.slot_sel == 4 && ui.slot_notice_index == 2 && pixels[60 * 240 + 86] == 0xbf6c,
+          "saving notice stays on its cassette when selection moves");
+    tape_ui_update(&ui, &controls, 1309);
+    CHECK(ui.slot_notice, "completed save notice remains briefly visible");
+    tape_ui_update(&ui, &controls, 1310);
+    CHECK(!ui.slot_notice, "completed save notice expires");
+
+    controls.buttons = 1U << BTN_PLAY;
+    tape_ui_update(&ui, &controls, 1400);
+    controls.buttons = 0;
+    tape_ui_update(&ui, &controls, 1401);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(ui.slot_notice && ui.slot_notice_index == 4 && pixels[96 * 240 + 78] == 0xbf6c,
+          "loading a blank cassette shows green LOADING on its row");
+    banded_paint_matches(&ui);
+    tape_ui_update(&ui, &controls, 2600);
+    CHECK(ui.slot_notice && tp.slot_req, "loading notice remains while the audio request is pending");
+    tape_render(&tp, audio);
+    tape_ui_update(&ui, &controls, 2601);
+    CHECK(!ui.slot_notice && tp.nhits == 0, "blank load completes and its overdue notice expires");
+
+    controls.encoders[0] = -2;
+    tape_ui_update(&ui, &controls, 2700);
+    controls.encoders[0] = 0;
+    controls.buttons = 1U << BTN_PLAY;
+    tape_ui_update(&ui, &controls, 2701);
+    controls.buttons = 0;
+    tape_ui_update(&ui, &controls, 2702);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(ui.slot_notice_index == 2 && pixels[60 * 240 + 78] == 0xbf6c,
+          "loading a saved cassette shows LOADING on its row");
+    tape_render(&tp, audio);
+    tape_ui_update(&ui, &controls, 3901);
+    CHECK(!ui.slot_notice, "completed load notice expires");
+
+    uint32_t start = UINT32_MAX - 500U;
+    controls.buttons = 1U << BTN_SAVE;
+    tape_ui_update(&ui, &controls, start);
+    controls.buttons = 0;
+    tape_ui_update(&ui, &controls, start + 1U);
+    tape_render(&tp, audio);
+    tape_ui_update(&ui, &controls, start + 1200U);
+    CHECK(ui.slot_notice, "save notice remains visible across clock wrap");
+    tape_ui_update(&ui, &controls, start + 1201U);
+    CHECK(!ui.slot_notice, "save notice expires across clock wrap");
+
+    controls.buttons = 1U << BTN_SAVE;
+    tape_ui_update(&ui, &controls, start + 1300U);
+    tape_ui_update(&ui, &controls, start + 2500U);
+    controls.buttons = 0;
+    tape_ui_update(&ui, &controls, start + 2501U);
+    CHECK(!ui.slot_notice && !tp.slot_req, "holding SAVE to clear does not show a save notice");
+
+    ui.slot_sel = TAPE_SAVE_SLOTS;
+    controls.buttons = 1U << BTN_PLAY;
+    tape_ui_update(&ui, &controls, start + 2600U);
+    controls.buttons = 0;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    unsigned red = 0;
+    for (unsigned y = 4; y < 18; ++y)
+        for (unsigned x = 12; x < 132; ++x)
+            if (pixels[y * 240 + x] == 0xf800) ++red;
+    CHECK(red > 0 && !tp.slot_req, "rejected cassette load displays an error");
+}
+
+static void test_scrub_timeline(void)
+{
+    static uint16_t pixels[240 * 240];
+    struct tape_ui ui;
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    ui.page = PAGE_SCRUB;
+    tp.pos = tp.length / 10;
+    tp.nhits = 4;
+    tp.hit[0] = (struct tape_hit){ .pos = tp.length / 4, .pad = 0 };
+    tp.hit[1] = (struct tape_hit){ .pos = tp.length * 3 / 4, .pad = TAPE_SYNTH_PAD };
+    tp.hit[2] = (struct tape_hit){ .pos = tp.length / 2, .pad = 0 };
+    tp.hit[3] = (struct tape_hit){ .pos = tp.length / 2, .pad = TAPE_SYNTH_PAD };
+    tape_ui_frame(&ui);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[164 * 240 + 66] == 0xf800 && pixels[188 * 240 + 66] == 0x2104,
+          "pad hits appear only in the upper scrub strip");
+    CHECK(pixels[188 * 240 + 172] == 0xb4d8 && pixels[164 * 240 + 172] == 0x2104,
+          "synth notes appear only in the lower scrub strip");
+    CHECK(pixels[164 * 240 + 119] == 0xf800 && pixels[188 * 240 + 119] == 0xb4d8,
+          "simultaneous pad and synth hits remain visible in both strips");
+    CHECK(pixels[164 * 240 + 33] == 0xffff && pixels[188 * 240 + 33] == 0xffff,
+          "both scrub strips share the playhead");
+    banded_paint_matches(&ui);
+
+    ui.beat_grid = 1;
+    tp.grain_enabled = 1;
+    tp.grain_window_start = tp.length / 2;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[171 * 240 + 13] == 0xffff && pixels[195 * 240 + 13] == 0xffff,
+          "beat markers appear on both scrub strips");
+    CHECK(pixels[172 * 240 + 120] == 0xbf6c && pixels[196 * 240 + 120] == 0xbf6c,
+          "micro-loop window appears on both scrub strips");
+    banded_paint_matches(&ui);
+
+    ui.page = PAGE_TAPE;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[164 * 240 + 66] == 0xf800 && pixels[164 * 240 + 172] == 0xf800,
+          "other cassette pages retain their combined timeline");
+}
+
+static void test_cassette_control_display(void)
+{
+    static const unsigned pages[] = { PAGE_TAPE, PAGE_PADFX, PAGE_SHUTTLE, PAGE_TAPEFX, PAGE_SCRUB };
+    static uint16_t before[240 * 240], after[240 * 240];
+    struct tape_ui ui;
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    for (unsigned i = 0; i < sizeof pages / sizeof pages[0]; ++i) {
+        ui.page = (uint8_t)pages[i];
+        for (unsigned synth = 0; synth < 2; ++synth) {
+            ui.synth_selected = (uint8_t)synth;
+            tp.speed_q16 = 0; tp.bend = 0; tp.freak = 0;
+            tape_ui_paint(&ui, 0, 240, before);
+            tp.speed_q16 = 65536;
+            tape_ui_paint(&ui, 0, 240, after);
+            CHECK(paint_rows_differ(before, after, 182, 14) ==
+                  (ui.page != PAGE_SCRUB && (!synth || ui.page == PAGE_SHUTTLE)),
+                  "speed display follows available transport controls on page %u, synth %u", ui.page, synth);
+            tp.speed_q16 = 0;
+            tp.bend = 1000;
+            tape_ui_paint(&ui, 0, 240, after);
+            CHECK(paint_rows_differ(before, after, 182, 14) ==
+                  (ui.page != PAGE_TAPE && ui.page != PAGE_SCRUB),
+                  "bend display follows E6 on page %u", ui.page);
+            tp.bend = 0;
+            tp.freak = 255;
+            tape_ui_paint(&ui, 0, 240, after);
+            CHECK(paint_rows_differ(before, after, 201, 10) == (ui.page == PAGE_TAPE),
+                  "freak display follows E6 on page %u", ui.page);
+        }
+        banded_paint_matches(&ui);
+    }
+
+    ui.page = PAGE_PADFX;
+    ui.synth_selected = 0;
+    tp.pad[0].reverb = tp.pad[0].delay = 0;
+    tp.delay_ms = 30; tp.delay_feedback = 0; tp.reverb_size = 0;
+    tape_ui_paint(&ui, 0, 240, before);
+    for (unsigned i = 0; i < 5; ++i) {
+        tp.pad[0].reverb = i == 0 ? 255 : 0;
+        tp.pad[0].delay = i == 1 ? 255 : 0;
+        tp.delay_ms = i == 2 ? 740 : 30;
+        tp.delay_feedback = i == 3 ? 255 : 0;
+        tp.reverb_size = i == 4 ? 255 : 0;
+        tape_ui_paint(&ui, 0, 240, after);
+        for (unsigned j = 0; j < 5; ++j) {
+            unsigned changed = 0;
+            for (unsigned y = 198; y < 231; ++y)
+                for (unsigned x = 9 + j * 48; x < 42 + j * 48; ++x)
+                    if (before[y * 240 + x] != after[y * 240 + x]) ++changed;
+            CHECK(j == i ? changed > 0 : changed == 0,
+                  "FX value %u changes only knob %u", i, j);
+        }
+    }
+    banded_paint_matches(&ui);
+
+    ui.page = PAGE_TAPEFX;
+    tp.tape_fx_enabled = 1;
+    tp.wow = tp.flutter = tp.wobble = tp.hiss = tp.decay = 0;
+    tape_ui_paint(&ui, 0, 240, before);
+    for (unsigned i = 0; i < 5; ++i) {
+        tp.wow = i == 0 ? 255 : 0;
+        tp.flutter = i == 1 ? 255 : 0;
+        tp.wobble = i == 2 ? 255 : 0;
+        tp.hiss = i == 3 ? 255 : 0;
+        tp.decay = i == 4 ? 255 : 0;
+        tape_ui_paint(&ui, 0, 240, after);
+        for (unsigned j = 0; j < 5; ++j) {
+            unsigned changed = 0;
+            for (unsigned y = 198; y < 231; ++y)
+                for (unsigned x = 9 + j * 48; x < 42 + j * 48; ++x)
+                    if (before[y * 240 + x] != after[y * 240 + x]) ++changed;
+            CHECK(j == i ? changed > 0 : changed == 0,
+                  "tape FX value %u changes only knob %u", i, j);
+        }
+    }
+    banded_paint_matches(&ui);
+}
+
+static void test_tape_fx_readout(void)
+{
+    static uint16_t before[240 * 240], after[240 * 240];
+    struct tape_ui ui;
+    struct tape_controls controls = {0};
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    ui.page = PAGE_TAPEFX;
+    tp.tape_fx_enabled = 1;
+    tape_ui_paint(&ui, 0, 240, before);
+    for (unsigned i = 0; i < 5; ++i) {
+        controls.encoders[i + 1U] = i == 4 ? -1 : 1;
+        tape_ui_update(&ui, &controls, 100 + i);
+        controls.encoders[i + 1U] = 0;
+        CHECK(ui.tape_fx_value_active && ui.tape_fx_value_index == i,
+              "tape FX E%u shows its own readout", i + 1);
+        tape_ui_paint(&ui, 0, 240, after);
+        unsigned changed = 0;
+        for (unsigned y = 4; y < 132; ++y)
+            for (unsigned x = 0; x < 240; ++x)
+                if (before[y * 240 + x] != after[y * 240 + x]) ++changed;
+        CHECK(changed > 0, "tape FX E%u displays an effect name and value", i + 1);
+        unsigned name_pixels = 0, value_pixels = 0;
+        for (unsigned y = 15; y < 36; ++y)
+            for (unsigned x = 0; x < 240; ++x)
+                if (after[y * 240 + x] == 0x738e) ++name_pixels;
+        for (unsigned y = 48; y < 111; ++y)
+            for (unsigned x = 0; x < 240; ++x)
+                if (after[y * 240 + x] == 0xbf6c) ++value_pixels;
+        CHECK(name_pixels > 100 && value_pixels > 1000,
+              "tape FX readout has a large name and value");
+        banded_paint_matches(&ui);
+    }
+    tape_ui_update(&ui, &controls, 2603);
+    CHECK(ui.tape_fx_value_active, "tape FX readout remains for 2.5 seconds");
+    tape_ui_update(&ui, &controls, 2604);
+    CHECK(!ui.tape_fx_value_active, "tape FX readout expires after 2.5 seconds");
+    tape_ui_paint(&ui, 0, 240, after);
+    unsigned cassette_changed = 0;
+    for (unsigned y = 4; y < 132; ++y)
+        for (unsigned x = 0; x < 240; ++x)
+            if (before[y * 240 + x] != after[y * 240 + x]) ++cassette_changed;
+    CHECK(!cassette_changed, "the cassette is restored after the readout expires");
+
+    uint32_t start = UINT32_MAX - 1000U;
+    controls.encoders[1] = 1;
+    tape_ui_update(&ui, &controls, start);
+    controls.encoders[1] = 0;
+    tape_ui_update(&ui, &controls, start + 2499U);
+    CHECK(ui.tape_fx_value_active, "tape FX readout survives clock wrap");
+    tape_ui_update(&ui, &controls, start + 2500U);
+    CHECK(!ui.tape_fx_value_active, "tape FX readout expires across clock wrap");
+    controls.encoders[2] = 1;
+    tape_ui_update(&ui, &controls, start + 2501U);
+    controls.encoders[2] = 0;
+    controls.buttons = 1U << BTN_HOME;
+    tape_ui_update(&ui, &controls, start + 2502U);
+    CHECK(ui.page == PAGE_TAPE && !ui.tape_fx_value_active,
+          "leaving ENV clears its readout");
+}
+
+static void test_pad_fx_readout(void)
+{
+    static uint16_t idle[240 * 240], pixels[240 * 240], selected[240 * 240];
+    struct tape_ui ui;
+    struct tape_controls controls = {0};
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    ui.page = PAGE_PADFX;
+    tp.pad[0].level = tp.pad[0].reverb = tp.pad[0].delay = 100;
+    tp.pad[1].reverb = 20;
+    tp.delay_ms = 300; tp.delay_feedback = tp.reverb_size = 100;
+    tape_ui_frame(&ui);
+    tape_ui_paint(&ui, 0, 240, idle);
+    tp.cache_valid = 1;
+    controls.encoders[0] = 1;
+    tape_ui_update(&ui, &controls, 90);
+    controls.encoders[0] = 0;
+    CHECK(tp.pad[0].level == 100 && tp.cache_valid && !ui.pad_fx_value_active,
+          "FX E0 leaves pad volume, cache and readout unchanged");
+    for (unsigned i = 0; i < 5; ++i) {
+        controls.encoders[i + 1U] = 1;
+        tape_ui_update(&ui, &controls, 100 + i);
+        controls.encoders[i + 1U] = 0;
+        CHECK(ui.pad_fx_value_active && ui.pad_fx_value_index == i,
+              "FX E%u shows its own readout", i + 1U);
+        tape_ui_paint(&ui, 0, 240, pixels);
+        unsigned name_pixels = 0, value_pixels = 0;
+        for (unsigned y = 15; y < 36; ++y)
+            for (unsigned x = 0; x < 240; ++x)
+                if (pixels[y * 240 + x] == 0x738e) ++name_pixels;
+        for (unsigned y = 48; y < 111; ++y)
+            for (unsigned x = 0; x < 240; ++x)
+                if (pixels[y * 240 + x] == 0xbf6c) ++value_pixels;
+        CHECK(name_pixels > 100 && value_pixels > 1000,
+              "FX E%u displays a large name and value", i + 1U);
+        banded_paint_matches(&ui);
+    }
+    CHECK(tp.pad[0].level == 100 && tp.pad[0].reverb == 104 && tp.pad[0].delay == 104 &&
+          tp.delay_ms == 310 && tp.delay_feedback == 104 && tp.reverb_size == 104,
+          "FX knobs preserve the five encoder mappings and delay milliseconds");
+
+    controls.encoders[1] = 1;
+    tape_ui_update(&ui, &controls, 110);
+    controls.encoders[1] = 0;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    controls.keys = 1U << 1;
+    tape_ui_update(&ui, &controls, 111);
+    controls.keys = 0;
+    tape_ui_paint(&ui, 0, 240, selected);
+    CHECK(ui.sel_pad == 1 && paint_rows_differ(pixels, selected, 48, 63) &&
+          !paint_rows_differ(pixels, selected, 117, 11),
+          "FX readout follows the selected pad without a separate pad indicator");
+    ui.dbg[0] = 'X';
+    tape_ui_paint(&ui, 0, 240, selected);
+    CHECK(!paint_rows_differ(idle, selected, 15, 96),
+          "device diagnostic suppresses the FX readout");
+    ui.dbg[0] = 0;
+
+    tape_ui_update(&ui, &controls, 2609);
+    CHECK(ui.pad_fx_value_active, "FX readout remains for 2.5 seconds after the last turn");
+    tape_ui_update(&ui, &controls, 2610);
+    tape_ui_paint(&ui, 0, 240, selected);
+    CHECK(!ui.pad_fx_value_active && !paint_rows_differ(idle, selected, 4, 128),
+          "cassette artwork returns without a pad indicator when the FX readout expires");
+
+    uint32_t start = UINT32_MAX - 1000U;
+    controls.encoders[3] = 1;
+    tape_ui_update(&ui, &controls, start);
+    controls.encoders[3] = 0;
+    tape_ui_update(&ui, &controls, start + 2499U);
+    CHECK(ui.pad_fx_value_active, "FX readout survives clock wrap");
+    tape_ui_update(&ui, &controls, start + 2500U);
+    CHECK(!ui.pad_fx_value_active, "FX readout expires across clock wrap");
+    controls.encoders[1] = 1;
+    tape_ui_update(&ui, &controls, start + 2501U);
+    controls.encoders[1] = 0;
+    controls.buttons = 1U << BTN_ENV;
+    tape_ui_update(&ui, &controls, start + 2502U);
+    CHECK(ui.page == PAGE_TAPEFX && !ui.pad_fx_value_active && !ui.tape_fx_value_active,
+          "leaving FX clears its readout without showing an ENV readout");
+}
+
+static void test_length_overlay(void)
+{
+    static uint16_t idle[240 * 240], pixels[240 * 240];
+    struct tape_ui ui;
+    struct tape_controls controls = {0};
+    fresh(5);
+    init_normal_ui(&ui, &tp);
+    tape_ui_frame(&ui);
+    tape_ui_paint(&ui, 0, 240, idle);
+
+    controls.encoders[0] = -1;
+    tape_ui_update(&ui, &controls, 100);
+    controls.encoders[0] = 0;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(tape_seconds(&tp) == 5 && pixels[171 * 240 + 120] == 0x4208 &&
+          pixels[171 * 240 + 128] == 0x4208 && pixels[171 * 240 + 129] == 0x2104 &&
+          pixels[165 * 240 + 120] == 0x2104,
+          "minimum loop shows subtle, closely spaced grey ticks on the play bar");
+    CHECK(!paint_rows_differ(idle, pixels, 4, 128),
+          "length overlay leaves the cassette artwork unchanged");
+    banded_paint_matches(&ui);
+
+    controls.encoders[0] = 1;
+    tape_ui_update(&ui, &controls, 200);
+    controls.encoders[0] = 0;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(tape_seconds(&tp) == 6 && pixels[171 * 240 + 128] == 0x2104 &&
+          pixels[171 * 240 + 129] == 0x4208,
+          "increasing loop length spreads the lines apart");
+    controls.encoders[0] = 24;
+    tape_ui_update(&ui, &controls, 300);
+    controls.encoders[0] = 0;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(tape_seconds(&tp) == 30 && pixels[171 * 240 + 153] == 0x4208 &&
+          pixels[171 * 240 + 87] == 0x4208,
+          "maximum loop shows widely spaced lines on both sides");
+    banded_paint_matches(&ui);
+    tp.length = 30U * TAPE_RATE;
+    ui.beat_grid = 1;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[171 * 240 + 87] == 0xffff,
+          "beat markers remain bright when they overlap the length ticks");
+    banded_paint_matches(&ui);
+    ui.beat_grid = 0;
+    tp.length = 5U * TAPE_RATE;
+    ui.marker_count = 1;
+    ui.marker_pos[0] = 500;
+    ui.marker_pad[0] = 0;
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(pixels[171 * 240 + 120] == 0xf800 && pixels[171 * 240 + 12] == 0xffff,
+          "recorded hits and the playhead remain visible over the length lines");
+    ui.marker_count = 0;
+
+    controls.encoders[0] = -25;
+    tape_ui_update(&ui, &controls, 400);
+    controls.encoders[0] = 0;
+    tape_ui_update(&ui, &controls, 699);
+    CHECK(ui.length_overlay_active, "length overlay remains briefly after the last turn");
+    tape_ui_update(&ui, &controls, 700);
+    tape_ui_paint(&ui, 0, 240, pixels);
+    CHECK(!ui.length_overlay_active && !paint_rows_differ(idle, pixels, 160, 14),
+          "play bar returns to normal when the overlay expires");
+
+    uint32_t start = UINT32_MAX - 1000U;
+    controls.encoders[0] = 1;
+    tape_ui_update(&ui, &controls, start);
+    controls.encoders[0] = 0;
+    tape_ui_update(&ui, &controls, start + 299U);
+    CHECK(ui.length_overlay_active, "length overlay survives clock wrap");
+    tape_ui_update(&ui, &controls, start + 300U);
+    CHECK(!ui.length_overlay_active, "length overlay expires across clock wrap");
+    controls.encoders[0] = 1;
+    tape_ui_update(&ui, &controls, start + 301U);
+    controls.encoders[0] = 0;
+    controls.buttons = 1U << BTN_SEL;
+    tape_ui_update(&ui, &controls, start + 302U);
+    CHECK(ui.page == PAGE_SHUTTLE && !ui.length_overlay_active,
+          "leaving home clears the length overlay");
+    controls.buttons = 0;
+    controls.encoders[0] = 1;
+    tape_ui_update(&ui, &controls, start + 303U);
+    CHECK(!ui.length_overlay_active, "shuttle length changes do not show the home overlay");
+}
+
 int main(int argc, char **argv)
 {
     make_samples();
@@ -1755,6 +2808,20 @@ int main(int argc, char **argv)
     test_pad_edge_fades();
     test_transport_cache();
     test_cache_control_invalidation();
+    test_tape_fx_encoders();
+    test_tape_fx_readout();
+    test_pad_fx_readout();
+    test_slot_notices();
+    test_home_encoders();
+    test_cassette_page_titles();
+    test_shuttle_slider();
+    test_length_overlay();
+    test_tape_fx_transport();
+    test_cassette_control_display();
+    test_scrub_timeline();
+    test_page_mapping();
+    test_bank_b();
+    test_bank_flip();
     test_scrub();
     test_speed();
     test_effects();
@@ -1767,12 +2834,14 @@ int main(int argc, char **argv)
     test_shuttle_and_ui();
     test_micro_loop();
     test_micro_loop_position_control();
+    test_synth_encoder_mapping();
     test_bias_synth();
     test_synth_live_edits();
     test_synth_motion_live_edits();
     test_synth_edit_smoothing();
     test_bias_knob_render();
     test_synth_retrigger_smooth();
+    test_synth_retrigger_reuse();
     test_instrument_selection();
     test_bias_reference_sound();
     test_synth_hall_and_shimmer();

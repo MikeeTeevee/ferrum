@@ -6,17 +6,39 @@
 <style>
   body { background:#111011; color:#e4e3e1; font:13px/1.4 Consolas,monospace; margin:16px; }
   h1 { font-size:15px; margin:0 0 10px; color:#baef61; }
-  #wrap { display:flex; gap:20px; flex-wrap:wrap; align-items:flex-start; }
-  canvas { width:480px; height:480px; image-rendering:pixelated; border:3px solid #743080; border-radius:6px; background:#000; }
+  #wrap { overflow-x:auto; }
+  .device { box-sizing:border-box; width:min(1200px, 100%); min-width:860px; padding:24px;
+    background:#191919; border:3px solid #444; border-radius:28px; color:#e4e3e1; }
+  .deck { display:grid; grid-template-columns:205px minmax(240px, 300px) minmax(340px, 1fr);
+    gap:18px; align-items:start; }
+  .display canvas { box-sizing:border-box; display:block; width:100%; height:auto; image-rendering:pixelated;
+    border:5px solid #241e2a; border-radius:10px; background:#000; }
+  .left-controls, .right-controls { display:grid; gap:14px; }
+  #left-encs { display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; }
+  #right-encs { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; }
+  #buttons { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:5px;
+    padding:8px; background:#242424; border:2px solid #484848; border-radius:10px; }
+  #octaves { display:grid; grid-template-columns:repeat(2, 1fr); gap:5px; }
   #start { color:#baef61; margin:0 0 10px; }
-  .panel { min-width:360px; max-width:520px; }
-  .row { display:flex; flex-wrap:wrap; gap:4px; margin:6px 0; }
-  button { background:#2a2a38; color:#ddd; border:1px solid #444; border-radius:4px; padding:5px 8px; font:inherit; cursor:pointer; user-select:none; }
+  button { background:#303030; color:#eee; border:1px solid #555; border-radius:4px; padding:5px 8px; font:inherit; cursor:pointer; user-select:none; }
   button:active, button.on { background:#baef61; color:#111; }
   button.led { border-color:#d23ee7; box-shadow:0 0 6px #d23ee7aa; }
-  .key { width:36px; height:46px; padding:2px; font-size:10px; }
-  .enc { display:flex; align-items:center; gap:3px; background:#1e1e28; padding:3px 6px; border-radius:4px; }
-  .enc span { width:24px; color:#baef61; }
+  .panel-button { min-width:0; min-height:36px; padding:4px 1px; background:#393939;
+    color:#eee; border-color:#666; font-size:11px; font-weight:bold; }
+  .enc, .master { min-width:0; text-align:center; font-size:10px; font-weight:bold; }
+  .enc span, .master label { display:block; white-space:nowrap; margin-bottom:5px; }
+  .detents { display:flex; justify-content:center; gap:4px; }
+  .detents button { width:32px; height:32px; padding:0; border-radius:50%; font-size:17px; }
+  .master input { width:90%; margin:8px 0 0; accent-color:#baef61; }
+  .keyboard { position:relative; height:146px; margin-top:22px; padding:0;
+    background:#292929; border:5px solid #444; border-radius:13px; overflow:hidden; }
+  .key { position:absolute; box-sizing:border-box; transform:translateX(-50%); top:0; padding:5px 1px;
+    line-height:1.2; text-align:center; font-size:10px; border-radius:0 0 8px 8px; touch-action:none; }
+  .key.white { width:6.25%; height:100%; background:#e2e2e2; color:#181818; border:1px solid #555; }
+  .key.black { z-index:1; width:3.7%; height:59%; background:#292929; color:#fff; border:1px solid #666; }
+  .key.on { background:#baef61; color:#111; }
+  .key span { position:absolute; bottom:6px; left:0; right:0; overflow:hidden; }
+  .help { max-width:1000px; }
   h2 { font-size:12px; margin:12px 0 2px; color:#888; font-weight:normal; text-transform:uppercase; letter-spacing:1px; }
   kbd { background:#2a2a38; border:1px solid #444; border-radius:3px; padding:0 4px; }
   td { padding:1px 8px 1px 0; vertical-align:top; }
@@ -27,39 +49,53 @@
 <h1>FM1 Tape Loop: simulator (same engine, UI and cassette code as the firmware)</h1>
 <p>Ten cassettes store loop length, dubbed pad hits and synth notes, and per-pad settings; simulator slots persist in this browser.</p>
 <div id="wrap">
-  <div>
-    <canvas id="lcd" width="240" height="240"></canvas>
-    <div id="status"></div>
+  <div class="device" aria-label="FM1 controls">
+    <div class="deck">
+      <div class="left-controls">
+        <div id="left-encs">
+          <div class="master"><label for="knob">MASTER</label>
+            <input id="knob" type="range" min="0" max="1023" value="0" title="Hardware master volume; not used by Ferrum">
+          </div>
+        </div>
+        <div id="octaves"></div>
+      </div>
+      <div class="display">
+        <canvas id="lcd" width="240" height="240"></canvas>
+        <div id="status"></div>
+      </div>
+      <div class="right-controls">
+        <div id="right-encs"></div>
+        <div id="buttons"></div>
+      </div>
+    </div>
+    <div id="keys" class="keyboard" aria-label="FM1 keyboard"></div>
   </div>
-  <div class="panel">
-    <h2>Buttons (hold with mouse)</h2><div class="row" id="buttons"></div>
-    <h2>Encoders (click +/- or mouse wheel)</h2><div class="row" id="encs"></div>
-    <h2>Knob: freak out</h2>
-    <input id="knob" type="range" min="0" max="1023" value="0" style="width:100%">
-    <h2>Keys 1-27 (pads = first 8; shuttle and synth use all)</h2><div class="row" id="keys"></div>
+</div>
+  <div class="help">
+    <p>Turn encoders with the mouse wheel or +/−. Hold panel buttons and keys with the mouse.
+      The master control is handled by the hardware; PRESETS (E6) controls freak out on HOME.</p>
     <h2>Computer keyboard</h2>
     <table>
-      <tr><td><kbd>A S D F G H J K</kbd></td><td>pads 1-8 (keys 1-8)</td></tr>
+      <tr><td><kbd>A S D F G H J K</kbd></td><td>pads 1-8 (keys 1-8); keys 9-16 are bank B</td></tr>
       <tr><td><kbd>Z X C V B N M , . /</kbd> <kbd>Q W E R T Y U I O</kbd></td><td>keys 9-27 (shuttle and synth pages)</td></tr>
       <tr><td><kbd>Space</kbd> <kbd>Enter</kbd></td><td>PLAY, REC</td></tr>
       <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>OCT-/OCT+: synth octave when synth is selected, otherwise hold rewind / fast-forward</td></tr>
-      <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></td><td>pages: tape, shuttle, pad FX, tape FX</td></tr>
-      <tr><td><kbd>5</kbd> + pad</td><td>hold SCL and press a pad to scrub</td></tr>
-      <tr><td><kbd>7</kbd></td><td>SAMPLES page (E0 pad, E1 volume, E2 reverb, E3 delay, E4 pitch)</td></tr>
+      <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></td><td>pages: tape, delay/reverb FX, shuttle, tape FX</td></tr>
+      <tr><td><kbd>5</kbd></td><td>EDIT: scrub page; hold a pad key to erase its hits under the head</td></tr>
+      <tr><td><kbd>7</kbd></td><td>GLO: SAMPLES page and pad selection; press again to switch banks</td></tr>
       <tr><td><kbd>8</kbd></td><td>toggle micro-loop; E1 moves, E2 sizes, E3 toggles hold on tape/shuttle pages</td></tr>
-      <tr><td><kbd>9</kbd></td><td>BIAS HEAD synth: E5 selects parameter bank, E0–E4 edit; all 27 keys play notes</td></tr>
-      <tr><td><kbd>0</kbd></td><td>LFO: toggle keyboard instrument between pads and synth</td></tr>
-      <tr><td><kbd>6</kbd></td><td>open SAVE; E0 selects, tap SAVE again stores, PLAY loads (hold 1.2 s clears current loop)</td></tr>
-      <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>E0 (loop length / level / wow)</td></tr>
+      <tr><td><kbd>9</kbd></td><td>ARP: BIAS HEAD synth settings; E0 selects parameter bank, E1–E5 edit; all 27 keys play notes</td></tr>
+      <tr><td><kbd>0</kbd></td><td>LFO: toggle keyboard instrument between pads and synth on HOME</td></tr>
+      <tr><td><kbd>6</kbd></td><td>open SAVE; E0 selects, tap SAVE again stores, PLAY loads (an empty slot loads a blank loop); hold 1.2 s clears current loop</td></tr>
+      <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>E0 (loop length / toggle / selection)</td></tr>
       <tr><td><kbd>&uarr;</kbd> <kbd>&darr;</kbd></td><td>E6 pitch bend</td></tr>
       <tr><td><kbd>-</kbd> <kbd>=</kbd></td><td>knob down / up</td></tr>
     </table>
-  </div>
 </div>
 <script>
-const BTN = ['OCT-','OCT+','FX','SCL','ENV','LFO','EDIT','GLO','HOME','SAVE','ARP','SEQ','PLAY','REC'];
+const BTN = ['OCT-','OCT+','FX','SEL','ENV','LFO','EDIT','GLO','HOME','SAVE','ARP','SEQ','PLAY','REC'];
 const KB_KEYS = 'ASDFGHJK' + 'ZXCVBNM,./' + 'QWERTYUIO';
-const KB_BTN = { ' ':12, 'Enter':13, '[':0, ']':1, '1':8, '2':10, '3':2, '4':6, '5':3, '6':9, '7':7, '8':11, '9':4, '0':5 };
+const KB_BTN = { ' ':12, 'Enter':13, '[':0, ']':1, '1':8, '2':2, '3':3, '4':4, '5':6, '6':9, '7':7, '8':11, '9':10, '0':5 };
 const RATE = 44100, PAD_RATE = 32000;
 
 let wasm, mem, ex;
@@ -77,11 +113,11 @@ function restoreSavedSlots() {
   let saved;
   try { saved = JSON.parse(serialized); }
   catch (error) { console.error('Saved cassettes are not valid JSON:', error); return; }
-  if ((saved.version !== 1 && saved.version !== 2 && saved.version !== 3 && saved.version !== 4 && saved.version !== 5) || !Array.isArray(saved.slots) || saved.slots.length !== ex.sim_slot_count()) {
+  if ((saved.version !== 1 && saved.version !== 2 && saved.version !== 3 && saved.version !== 4 && saved.version !== 5 && saved.version !== 6) || !Array.isArray(saved.slots) || saved.slots.length !== ex.sim_slot_count()) {
     console.error('Saved cassettes have an unsupported format.');
     return;
   }
-  const format = saved.version - 1, head = format ? 10 : 2, stride = format === 4 ? 9 : format === 3 ? 7 : format === 2 ? 4 : 2;
+  const format = saved.version - 1, head = format === 5 ? 18 : format ? 10 : 2, stride = format >= 4 ? 9 : format === 3 ? 7 : format === 2 ? 4 : 2;
   const ptr = ex.sim_slot_io_ptr();
   for (let i = 0; i < saved.slots.length; i++) {
     const words = saved.slots[i];
@@ -104,9 +140,9 @@ function persistSavedSlots() {
     for (let i = 0; i < ex.sim_slot_count(); i++) {
       const ptr = ex.sim_slot_export(i), head = new Uint32Array(mem.buffer, ptr, 2);
       if (head[1] > 256) throw new Error(`Cassette ${i + 1} has too many hits.`);
-      slots.push(Array.from(new Uint32Array(mem.buffer, ptr, 10 + 9 * head[1])));
+      slots.push(Array.from(new Uint32Array(mem.buffer, ptr, 18 + 9 * head[1])));
     }
-    localStorage.setItem(SLOT_STORAGE_KEY, JSON.stringify({ version: 5, slots }));
+    localStorage.setItem(SLOT_STORAGE_KEY, JSON.stringify({ version: 6, slots }));
     storedSlotGeneration = generation;
   } catch (error) {
     console.error('Could not persist saved cassettes in browser storage:', error);
@@ -115,28 +151,7 @@ function persistSavedSlots() {
 }
 
 /* ---- pad sounds, synthesised at 32 kHz ---- */
-function synth(i) {
-  const n = i === 4 ? 40000 : 20000, d = new Float32Array(n);
-  let ph = 0, seed = 12345 + i;
-  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2147483648 - 1; };
-  let lp = 0, hp = 0;
-  for (let k = 0; k < n; k++) {
-    const t = k / PAD_RATE; let v = 0;
-    switch (i) {
-      case 0: ph += 2*Math.PI*(42+110*Math.exp(-t*22))/PAD_RATE; v = Math.sin(ph)*Math.exp(-t*7); break;
-      case 1: ph += 2*Math.PI*190/PAD_RATE; v = (rnd()*0.7+Math.sin(ph)*0.6)*Math.exp(-t*16); break;
-      case 2: { const x = rnd(); hp = x - lp; lp = x; v = hp*Math.exp(-t*45); break; }
-      case 3: { const b = Math.floor(t*100)%4===3 ? 0 : 1; v = rnd()*Math.exp(-((t*1000)%12)/4)*Math.exp(-t*9)*b + rnd()*0.4*Math.exp(-t*14); break; }
-      case 4: { const f=55; ph += 2*Math.PI*f/PAD_RATE; v = (Math.sin(ph)+0.3*Math.sin(2*ph))*Math.exp(-t*2.2); break; }
-      case 5: ph += 2*Math.PI*(120+60*Math.exp(-t*12))/PAD_RATE; v = Math.sin(ph)*Math.exp(-t*8); break;
-      case 6: ph += 2*Math.PI*880/PAD_RATE; v = (Math.sin(ph)+0.5*Math.sin(2*ph))*Math.exp(-t*7); break;
-      default: ph += 2*Math.PI*(2400*Math.exp(-t*9)+120)/PAD_RATE; v = Math.sin(ph)*Math.exp(-t*6); break;
-    }
-    d[k] = v;
-  }
-  return d;
-}
-const names = ['KICK','SNARE','HAT','CLAP','BASS','TOM','BLEEP','ZAP'];
+const names = ['THUD','GONG','CLANG','KNOCK','SHIMR','TOM','SHARD','BREATH','SUB','ANVIL','CHAIN','BONE','MOTH','BOILR','WIRE','VOID'];
 
 async function boot() {
   const res = await fetch('tape.wasm', { cache: 'no-store' });
@@ -145,12 +160,6 @@ async function boot() {
   ex.sim_init();
   restoreSavedSlots();
   storedSlotGeneration = ex.sim_slot_generation();
-  for (let p = 0; p < 8; p++) {
-    const s = synth(p), ptr = ex.sim_pad_ptr(p);
-    const dst = new Int16Array(mem.buffer, ptr, s.length);
-    for (let k = 0; k < s.length; k++) dst[k] = Math.max(-1, Math.min(1, s[k] * 0.8)) * 32767;
-    ex.sim_pad_commit(p, s.length);
-  }
   document.getElementById('start').disabled = false;
   requestAnimationFrame(loop);
 }
@@ -203,29 +212,40 @@ function updateLeds(m) {
   btnEls.forEach((b, i) => b.classList.toggle('led', !!((m >> i) & 1)));
 }
 const btnEls = BTN.map((name, i) => {
-  const b = document.createElement('button'); b.textContent = name;
+  const b = document.createElement('button'); b.textContent = name; b.className = 'panel-button';
   const dn = (e) => { e.preventDefault(); msBtn |= 1 << i; latchBtn |= 1 << i; b.classList.add('on'); };
   const up = () => { msBtn &= ~(1 << i); b.classList.remove('on'); };
   b.onpointerdown = dn; b.onpointerup = up; b.onpointerleave = up; b.onpointercancel = up;
-  document.getElementById('buttons').append(b); return b;
+  document.getElementById(i < 2 ? 'octaves' : 'buttons').append(b); return b;
 });
 const keyEls = [];
+const whiteKeys = [0,2,4,6,7,9,11,12,14,16,18,19,21,23,24,26];
 for (let i = 0; i < 27; i++) {
-  const b = document.createElement('button'); b.className = 'key';
-  b.innerHTML = (i + 1) + '<br>' + (i < 8 ? names[i].slice(0, 5) : '') + '<br>' + KB_KEYS[i];
+  const b = document.createElement('button');
+  const white = whiteKeys.indexOf(i);
+  const center = white >= 0 ? white + 0.5 : whiteKeys.filter(key => key < i).length;
+  b.className = 'key ' + (white >= 0 ? 'white' : 'black');
+  b.style.left = (center * 100 / 16) + '%';
+  b.setAttribute('aria-label', 'Key ' + (i + 1) + (i < 16 ? ' ' + names[i] : '') + ', keyboard ' + KB_KEYS[i]);
+  b.innerHTML = '<span>' + (i + 1) + '<br>' + (i < 16 ? names[i].slice(0, 5) + '<br>' : '') + KB_KEYS[i] + '</span>';
   const dn = (e) => { e.preventDefault(); msKeys |= 1 << i; latchKeys |= 1 << i; b.classList.add('on'); };
   const up = () => { msKeys &= ~(1 << i); b.classList.remove('on'); };
   b.onpointerdown = dn; b.onpointerup = up; b.onpointerleave = up; b.onpointercancel = up;
   document.getElementById('keys').append(b); keyEls.push(b);
 }
-for (let i = 0; i < 7; i++) {
+const encoders = [
+  [0, 'SELECT'], [6, 'PRESETS'], [1, 'ALGORITHM'],
+  [2, 'KNOB 1'], [3, 'KNOB 2'], [4, 'KNOB 3'], [5, 'KNOB 4']
+];
+for (const [i, label] of encoders) {
   const d = document.createElement('div'); d.className = 'enc';
-  d.innerHTML = '<span>E' + i + '</span>';
-  const m = document.createElement('button'); m.textContent = '-'; m.onclick = () => ex.sim_encoder(i, -1);
-  const p = document.createElement('button'); p.textContent = '+'; p.onclick = () => ex.sim_encoder(i, 1);
-  d.append(m, p);
+  d.innerHTML = '<span>' + label + ' · E' + i + '</span>';
+  const controls = document.createElement('div'); controls.className = 'detents';
+  const m = document.createElement('button'); m.textContent = '−'; m.setAttribute('aria-label', label + ' decrease'); m.onclick = () => ex.sim_encoder(i, -1);
+  const p = document.createElement('button'); p.textContent = '+'; p.setAttribute('aria-label', label + ' increase'); p.onclick = () => ex.sim_encoder(i, 1);
+  controls.append(m, p); d.append(controls);
   d.onwheel = (e) => { e.preventDefault(); ex.sim_encoder(i, e.deltaY < 0 ? 1 : -1); };
-  document.getElementById('encs').append(d);
+  document.getElementById(i === 0 || i === 1 || i === 6 ? 'left-encs' : 'right-encs').append(d);
 }
 
 /* ---- computer keyboard ---- */

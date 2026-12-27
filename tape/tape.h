@@ -21,18 +21,36 @@
 #include "fm1.h"
 #endif
 
+/* TAPE_DEVICE selects the reduced-RAM profile for the stock FM-1 (about 190 KB free). */
+#ifdef TAPE_DEVICE
+enum { TAPE_SYNTH_PREPARE_FRAMES = 256, TAPE_DEVICE_SYNTH_VOICES = 4 };
+#define TAPE_CFG_HITS 128
+#define TAPE_CFG_SLOTS 4
+#define TAPE_CFG_DELAY 8192
+#define TAPE_CFG_WAVES 4
+#define TAPE_CFG_WINDOW 512
+#define TAPE_CFG_SYNTH_TAILS (TAPE_DEVICE_SYNTH_VOICES - 1)
+#else
+#define TAPE_CFG_HITS 256
+#define TAPE_CFG_SLOTS 10
+#define TAPE_CFG_DELAY 32768
+#define TAPE_CFG_WAVES (TAPE_SYNTH_NOTES + TAPE_SYNTH_TAILS + TAPE_MAX_ACTIVE)
+#define TAPE_CFG_WINDOW 3072
+#define TAPE_CFG_SYNTH_TAILS 8
+#endif
+
 enum {
     TAPE_RATE = FM1_SAMPLE_RATE,
     TAPE_MIN_SECONDS = 5,
     TAPE_MAX_SECONDS = 30,
-    TAPE_PADS = 8,
-    TAPE_MAX_HITS = 256,
-    TAPE_SAVE_SLOTS = 10,
+    TAPE_PADS = 16,               /* bank A = pads 1-8, bank B = pads 9-16 */
+    TAPE_MAX_HITS = TAPE_CFG_HITS,
+    TAPE_SAVE_SLOTS = TAPE_CFG_SLOTS,
     TAPE_LIVE_VOICES = 8,
     TAPE_MAX_ACTIVE = 6,          /* hit instances rendered per block */
-    TAPE_WINDOW = 3072,           /* source frames fetched per instance per block */
+    TAPE_WINDOW = TAPE_CFG_WINDOW, /* larger spans are mixed in smaller source windows */
     TAPE_TRIGGERS = 16,
-    TAPE_DELAY_FRAMES = 32768,
+    TAPE_DELAY_FRAMES = TAPE_CFG_DELAY,
     TAPE_PREDELAY_FRAMES = 2205,  /* 50 ms reverb pre-delay */
     TAPE_ALLPASSES = 4,
     TAPE_MAX_SPEED = 20,          /* |tape speed| limit, multiples of play speed */
@@ -42,8 +60,8 @@ enum {
     TAPE_SYNTH_OCT_MIN = -1,      /* synth octave shift range set by OCT-/OCT+ */
     TAPE_SYNTH_OCT_MAX = 2,
     TAPE_SYNTH_PAD = TAPE_PADS,
-    TAPE_SYNTH_TAILS = 8,         /* retriggered voices left to finish their release */
-    TAPE_SYNTH_WAVES = TAPE_SYNTH_NOTES + TAPE_SYNTH_TAILS + TAPE_MAX_ACTIVE,
+    TAPE_SYNTH_TAILS = TAPE_CFG_SYNTH_TAILS, /* retriggered voices left to finish their release */
+    TAPE_SYNTH_WAVES = TAPE_CFG_WAVES,
     TAPE_SYNTH_WAVE_SIZE = 512
 };
 
@@ -64,6 +82,8 @@ struct tape_pad_source {
 };
 /* Provider for a plain int16 array: ctx is the array. */
 int tape_pcm_read(void *ctx, uint32_t start, uint32_t count, int16_t *out);
+/* Same for an int8 array (each sample is widened by 8 bits): half the RAM. */
+int tape_pcm8_read(void *ctx, uint32_t start, uint32_t count, int16_t *out);
 
 struct tape_hit {
     uint32_t pos;
@@ -81,15 +101,22 @@ struct tape_synth_voice {
     uint32_t age;
     uint32_t flux_env_start, filter_env_start;
     uint32_t prev_flux_env_start[2], prev_filter_env_start[2];
+    uint32_t retrigger_fade_start;
     uint64_t phase_age_q16;
     uint8_t active, releasing, note, ratio, drive, tone;
     uint8_t recording;
+    uint16_t retrigger_fade_frames;
     uint32_t release_age, record_pos, record_duration;
     struct tape_synth_extra synth;
+#ifdef TAPE_DEVICE
+    uint32_t start_order;
+    uint8_t fallback;
+#endif
 };
 struct tape_synth_wave {
     uint32_t increment;
-    uint8_t valid, ratio, drive, tone;
+    volatile uint8_t valid;
+    uint8_t ratio, drive, tone;
     uint8_t flux, lag, resonance, version;
     int16_t samples[TAPE_SYNTH_WAVE_SIZE];
     int16_t core_b[TAPE_SYNTH_WAVE_SIZE];
@@ -98,7 +125,7 @@ struct tape_synth_wave {
 struct tape_hall {
     int16_t pre[TAPE_PREDELAY_FRAMES];
     int16_t comb[4][1360], allp[TAPE_ALLPASSES][560];
-    uint16_t pre_p, comb_p[4], allp_p[TAPE_ALLPASSES];
+    uint16_t pre_p, comb_p[4], allp_p[TAPE_ALLPASSES], input_quiet;
     int32_t comb_lp[4], hp_lp;
 };
 struct tape_pad_mix { uint8_t level, reverb, delay; int8_t pitch; /* semitones */ };
@@ -119,7 +146,7 @@ struct tape {
     volatile uint8_t key_active;
     volatile int32_t key_speed_q16;            /* tape speed while key_active */
     volatile int16_t bend;                     /* -1000..1000 permille of the bend range */
-    volatile uint8_t wow, flutter, wobble, hiss, decay, freak;
+    volatile uint8_t wow, flutter, wobble, hiss, decay, freak, tape_fx_enabled;
     volatile uint8_t delay_feedback, reverb_size;
     volatile uint16_t delay_ms;
     volatile uint8_t seconds_req, clear_req;
@@ -154,13 +181,20 @@ struct tape {
     struct tape_voice voice[TAPE_LIVE_VOICES];
     struct tape_synth_voice synth_voice[TAPE_SYNTH_NOTES];
     struct tape_synth_voice synth_tail[TAPE_SYNTH_TAILS];
+#ifdef TAPE_DEVICE
+    uint32_t synth_order;
+#endif
     struct tape_synth_extra synth_live_patch;
     uint8_t synth_live_ratio, synth_live_drive, synth_live_tone;
     struct tape_synth_fade synth_fade[2];      /* earlier patches still fading out after edits */
     uint8_t synth_fade_count, synth_live_left;
     uint8_t synth_prev_reverb, synth_prev_shimmer;
     uint8_t synth_tail_next;
+#ifdef TAPE_DEVICE
+    struct tape_synth_wave synth_wave[3 * TAPE_SYNTH_WAVES];
+#else
     struct tape_synth_wave synth_wave[3][TAPE_SYNTH_WAVES];
+#endif
     uint8_t synth_wave_next[3];
     uint32_t synth_prev_keys;
     uint64_t synth_capstan_speed_q32;
@@ -179,6 +213,7 @@ struct tape {
     uint16_t comb_p[4], allp_p[2];
     struct tape_hall hall;                     /* synth-only reverb */
     int32_t comb_lp[4];
+    uint32_t delay_quiet, reverb_quiet, hall_quiet;
     int16_t window[TAPE_WINDOW];
     int16_t *cache;
     uint32_t cache_frames, cache_prev_pos;
@@ -190,6 +225,11 @@ struct tape {
 };
 
 void tape_init(struct tape *t);
+#ifdef TAPE_DEVICE
+/* Prepare at most TAPE_SYNTH_PREPARE_FRAMES generator samples per control call. */
+void tape_synth_prepare(struct tape *t);
+int tape_synth_preparing(const struct tape *t);
+#endif
 void tape_cache_bind(struct tape *t, int16_t *stereo, unsigned frames);
 void tape_cache_invalidate(struct tape *t);
 void tape_set_seconds(struct tape *t, unsigned seconds);
