@@ -104,6 +104,8 @@ hiss and delay/reverb instead of layering them over the dry transport sound.
 Micro-loop playback uses a ready cache when available; otherwise it renders the hit timeline.
 It does not fill the cache, so leave the mode off for a full normal forward pass to refresh it.
 
+Sampling code created by referencing the snapshot sampling in https://github.com/mhellar/numetal-battle-vest-fm1
+
 ## Test
 
     powershell -ExecutionPolicy Bypass -File test\run.ps1
