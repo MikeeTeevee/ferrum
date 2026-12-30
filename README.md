@@ -1,4 +1,4 @@
-# FM1 Tape Loop
+# INTERLOPER FERRUM FM1 Tape Loop Firmware
 
 Firmware concept for the M-VAVE FM1: a live tape loop instrument. The upstream
 [fm1_open](https://github.com/m-vave/fm1_open) is cloned into `reference/` (gitignored) and used only as a reference.
